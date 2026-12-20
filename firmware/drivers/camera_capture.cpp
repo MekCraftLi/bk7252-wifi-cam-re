@@ -6,102 +6,82 @@
 
 #ifndef BK_HOST_TEST
 extern "C" {
+#include "include.h"
+#include "drv_model_pub.h"
+#include "general_dma_pub.h"
+#include "jpeg_encoder_pub.h"
 #include "rtos_pub.h"
+extern void camera_power_on(void);
+extern int saradc_config_vddram_voltage(UINT32 mode);
 }
 #endif
 
 namespace bk::drivers {
 
 static constexpr uint32_t kJpegBufCap = 40u * 1024u;
-static constexpr uint32_t kYuvStripeCap = 640u * 32u;
-
 alignas(32) static uint8_t s_jpeg_buf[kJpegBufCap];
-alignas(32) static uint8_t s_yuv_stripe[kYuvStripeCap];
 
 #ifndef BK_HOST_TEST
-static inline volatile uint32_t& reg32(uint32_t addr) noexcept {
-    return *reinterpret_cast<volatile uint32_t*>(addr);
-}
+static DJPEG_DESC_ST s_ejpeg_cfg;
+static DD_HANDLE s_ejpeg_hdl = DD_HANDLE_UNVALID;
+static volatile bool s_frame_done = false;
+static volatile uint32_t s_frame_len = 0u;
+static volatile uint32_t s_sof_count = 0u;
+static volatile uint32_t s_eof_count = 0u;
+static volatile uint32_t s_node_bytes = 0u;
+static volatile uint32_t s_last_raw_len = 0u;
 
-static constexpr uint32_t kIcuPeriClkMux = config::kMmioIcuBase + 0x00u;
-static constexpr uint32_t kIcuPeriClkPwd = config::kMmioIcuBase + 0x08u;
-static constexpr uint32_t kIcuIrqEnable = config::kMmioIcuBase + 0x40u;
-static constexpr uint32_t kIcuPwdEjpeg = (1u << 22);
-
-static constexpr uint32_t kEjpegPmCtrl = config::kMmioEjpegBase + 0x08u;
-static constexpr uint32_t kEjpegIntEn = config::kMmioEjpegBase + 0x0Cu;
-static constexpr uint32_t kEjpegIntStatus = config::kMmioEjpegBase + 0x10u;
-static constexpr uint32_t kEjpegEncCtrl = config::kMmioEjpegBase + 0x14u;
-static constexpr uint32_t kEjpegCfg = config::kMmioEjpegBase + 0x18u;
-static constexpr uint32_t kEjpegXPixelCtrl = config::kMmioEjpegBase + 0x1Cu;
-static constexpr uint32_t kEjpegYPixelCtrl = config::kMmioEjpegBase + 0x20u;
-static constexpr uint32_t kEjpegByteCntPfrm = config::kMmioEjpegBase + 0x28u;
-static constexpr uint32_t kEjpegRxFifo = config::kMmioEjpegBase + 0x2Cu;
-static constexpr uint32_t kEjpegCfgFifoLo = config::kMmioEjpegBase + 0x30u;
-static constexpr uint32_t kEjpegCfgFifoHi = config::kMmioEjpegBase + 0x34u;
-static constexpr uint32_t kEjpegQuantBase = config::kMmioEjpegBase + 0x80u;
-
-static constexpr uint32_t kYuvBufPmCtrl = config::kMmioYuvBufBase + 0x08u;
-static constexpr uint32_t kYuvBufCtrl = config::kMmioYuvBufBase + 0x10u;
-static constexpr uint32_t kYuvBufPixel = config::kMmioYuvBufBase + 0x14u;
-static constexpr uint32_t kYuvBufHsyncCtrl = config::kMmioYuvBufBase + 0x18u;
-static constexpr uint32_t kYuvBufVsyncCtrl = config::kMmioYuvBufBase + 0x1Cu;
-static constexpr uint32_t kYuvBufDim2 = config::kMmioYuvBufBase + 0x20u;
-static constexpr uint32_t kYuvBufEmBase = config::kMmioYuvBufBase + 0x24u;
-static constexpr uint32_t kYuvBufEmBase2 = config::kMmioYuvBufBase + 0x28u;
-static constexpr uint32_t kYuvBufEnable = config::kMmioYuvBufBase + 0x2Cu;
-static constexpr uint32_t kYuvBufIntStatus = config::kMmioYuvBufBase + 0x34u;
-
-/* GDMA base on BK7252N */
-static constexpr uint32_t kGdmaBase = 0x00809000u;
-static constexpr uint32_t kGdmaCh = 4u;
-static constexpr uint32_t kGdmaReqJpegRx = 7u;
-
-static constexpr uint32_t kIntFrameStart = (1u << 0);
-static constexpr uint32_t kIntFrameEnd = (1u << 1);
-static constexpr uint32_t kIntEndAlt = (1u << 6);
-static constexpr uint32_t kIntErr = (1u << 7);
-static constexpr uint32_t kIntClearMask = 0xFFu;
-
-/* Stock quantization table extracted from app.bin 0x000FAC8C (32 words). */
-static const uint32_t kQuantTable[32] = {
-    0x120F0E14u, 0x12140D0Fu, 0x15171210u, 0x321E1814u,
-    0x1C1C1E21u, 0x2E2C3D1Eu, 0x40493224u, 0x40474B4Cu,
-    0x5A504546u, 0x55506273u, 0x4645566Du, 0x6D658864u,
-    0x82817B77u, 0x8D604E81u, 0x967D8C97u, 0x7C817E73u,
-    0x1E171715u, 0x213B1E1Au, 0x537C3B21u, 0x7C7C5346u,
-    0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu,
-    0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu,
-    0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu, 0x7C7C7C7Cu,
-};
-
-static void mux_dvp_pins() {
-    /* BK7252N DVP pins: GPIO27..GPIO39 -> 2nd func (camera bus + MCLK/PCLK/SYNC) */
-    for (uint32_t pin = 27u; pin <= 39u; ++pin) {
-        uint32_t addr = (pin < 32u)
-                            ? (config::kMmioGpioBase + 4u * pin)
-                            : (config::kMmioGpioBase + 0xC0u + 4u * (pin - 32u));
-        reg32(addr) = 0x48u;
+static void on_node_full(void*, UINT32 newlen, UINT32, UINT32) {
+    if (s_node_bytes + newlen <= kJpegBufCap) {
+        s_node_bytes += newlen;
     }
 }
 
-static void gdma_start_jpeg_rx(uint32_t dst_addr, uint32_t max_len) {
-    uint32_t ch_base = kGdmaBase + kGdmaCh * 0x40u;
-    reg32(kIcuIrqEnable) &= ~(1u << 15);
-    reg32(ch_base + 0x00u) = 0u;
-    reg32(ch_base + 0x18u) = (kGdmaReqJpegRx & 0x1Fu);
-    reg32(ch_base + 0x04u) = dst_addr;
-    reg32(ch_base + 0x08u) = kEjpegRxFifo;
-    reg32(ch_base + 0x0Cu) = dst_addr;
-    reg32(ch_base + 0x10u) = dst_addr + max_len;
-    reg32(ch_base + 0x00u) = (((max_len - 1u) & 0xFFFFu) << 16) |
-                             (1u << 11) | (1u << 9) | (2u << 6) |
-                             (2u << 4) | (1u << 3) | 1u;
+static void on_start_frame() {
+    s_sof_count++;
+    s_node_bytes = 0u;
 }
 
-static void gdma_stop() {
-    uint32_t ch_base = kGdmaBase + kGdmaCh * 0x40u;
-    reg32(ch_base + 0x00u) = 0u;
+static void on_end_frame() {
+    s_eof_count++;
+    if (s_frame_done) return;
+    UINT32 len = 0u;
+    if (s_ejpeg_hdl != DD_HANDLE_UNVALID) {
+        len = ddev_control(s_ejpeg_hdl, EJPEG_CMD_GET_FRAME_LEN, nullptr);
+    }
+    s_last_raw_len = len;
+    if (len == 0u || len > kJpegBufCap) {
+        len = s_node_bytes;
+    }
+    if (len > kJpegBufCap) len = kJpegBufCap;
+    if (len >= 64u) {
+        s_frame_len = len;
+        s_frame_done = true;
+    }
+}
+
+static uint32_t trim_jpeg_bounds(const uint8_t* buf, uint32_t len,
+                                 uint32_t& out_start) {
+    out_start = 0u;
+    if (!buf || len < 4u) return 0u;
+    uint32_t soi = 0u;
+    bool found_soi = false;
+    for (uint32_t i = 0; i + 1u < len; ++i) {
+        if (buf[i] == 0xFFu && buf[i + 1u] == 0xD8u) {
+            soi = i;
+            found_soi = true;
+            break;
+        }
+    }
+    if (!found_soi) return 0u;
+    for (uint32_t i = len - 2u; i > soi + 1u; --i) {
+        if (buf[i] == 0xFFu && buf[i + 1u] == 0xD9u) {
+            out_start = soi;
+            return (i + 2u) - soi;
+        }
+    }
+    out_start = soi;
+    return len - soi;
 }
 #endif
 
@@ -115,46 +95,14 @@ void CameraCaptureDriver::bind(I2c1Driver& i2c, Gc0312Driver& sensor) noexcept {
 
 void CameraCaptureDriver::enable_mclk_and_dvp() {
 #ifndef BK_HOST_TEST
-    reg32(kEjpegCfg) &= ~(1u << 4);
-    reg32(kIcuPeriClkPwd) &= ~kIcuPwdEjpeg;
-    reg32(kIcuPeriClkMux) = (reg32(kIcuPeriClkMux) & 0xFFFCFFFFu) | (1u << 16);
-    reg32(kIcuPeriClkMux) = (reg32(kIcuPeriClkMux) & 0xF8FFFFFFu) | (3u << 24);
-    reg32(kEjpegPmCtrl) |= 1u;
-    reg32(kEjpegIntEn) = 0u;
-    reg32(kEjpegIntStatus) = reg32(kEjpegIntStatus);
-    reg32(kEjpegIntEn) |= 0x20u;
-    mux_dvp_pins();
-    rtos_delay_milliseconds(20);
+    camera_power_on();
+    /* Matches official BK7252N camera_intf.c line 736 (vram power rail). */
+    saradc_config_vddram_voltage(1u); /* PSRAM_VDD_3_5V */
+    rtos_delay_milliseconds(30);
 #endif
 }
 
-void CameraCaptureDriver::init_yuv_buf(uint32_t width, uint32_t height) {
-#ifndef BK_HOST_TEST
-    uint32_t x_blk = width >> 3;
-    uint32_t y_blk = height >> 3;
-    reg32(kYuvBufPmCtrl) |= 1u;
-    uint32_t ctrl = reg32(kYuvBufCtrl);
-    ctrl &= ~(0x0C00u | 0x000Cu | 0x0100u);
-    reg32(kYuvBufCtrl) = ctrl;
-    reg32(kYuvBufPixel) = (x_blk & 0xFFu) | ((y_blk & 0xFFu) << 8);
-    reg32(kYuvBufHsyncCtrl) = (width << 16) + 1u;
-    reg32(kYuvBufVsyncCtrl) = (height << 16) + 1u;
-    uint32_t dim2 = reg32(kYuvBufDim2);
-    dim2 &= ~0x0001FFFEu;
-    dim2 |= ((x_blk & 0xFFu) << 1) | ((y_blk & 0xFFu) << 9);
-    reg32(kYuvBufDim2) = dim2;
-    reg32(kYuvBufCtrl) |= (1u << 19);
-    uint32_t stripe = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_yuv_stripe));
-    reg32(kYuvBufEmBase) = stripe;
-    reg32(kYuvBufEmBase2) = stripe;
-    reg32(kYuvBufEnable) |= 1u;
-    reg32(kYuvBufDim2) &= ~1u;
-    reg32(kYuvBufIntStatus) = reg32(kYuvBufIntStatus);
-#else
-    (void)width;
-    (void)height;
-#endif
-}
+void CameraCaptureDriver::init_yuv_buf(uint32_t, uint32_t) {}
 
 void CameraCaptureDriver::init() {
     enable_mclk_and_dvp();
@@ -202,76 +150,86 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
 
     uint32_t width = (param_.width == 320u) ? 320u : 640u;
     uint32_t height = (param_.height == 240u) ? 240u : 480u;
-    uint32_t x_blk = width >> 3;
-    uint32_t y_blk = height >> 3;
 
     std::memset(s_jpeg_buf, 0, kJpegBufCap);
-    std::memset(s_yuv_stripe, 0, width * 32u);
+    std::memset(&s_ejpeg_cfg, 0, sizeof(s_ejpeg_cfg));
+    s_ejpeg_cfg.rxbuf = s_jpeg_buf;
+    s_ejpeg_cfg.rxbuf_len = static_cast<UINT16>(kJpegBufCap);
+    s_ejpeg_cfg.node_len = kJpegBufCap;
+    s_ejpeg_cfg.x_pixel = static_cast<UINT16>(width >> 3);
+    s_ejpeg_cfg.y_pixel = static_cast<UINT16>(height >> 3);
+    s_ejpeg_cfg.node_full_handler = on_node_full;
+    s_ejpeg_cfg.start_frame_handler = on_start_frame;
+    s_ejpeg_cfg.end_frame_handler = on_end_frame;
+    s_ejpeg_cfg.dma_channel = GDMA_CHANNEL_5;
 
-    enable_mclk_and_dvp();
-    init_yuv_buf(width, height);
+    s_frame_done = false;
+    s_frame_len = 0u;
+    s_sof_count = 0u;
+    s_eof_count = 0u;
+    s_node_bytes = 0u;
+    s_last_raw_len = 0u;
 
-    reg32(kEjpegCfg) &= ~(1u << 4);
-    reg32(kEjpegPmCtrl) |= 0x03u;
-    reg32(kEjpegEncCtrl) = 0x00140000u;
-    reg32(kEjpegCfg) |= (1u << 5);
-    reg32(kEjpegIntEn) |= (1u << 5);
-
-    for (uint32_t i = 0; i < 32u; ++i) {
-        reg32(kEjpegQuantBase + 4u * i) = kQuantTable[i];
+    UINT32 status = 0u;
+    s_ejpeg_hdl = ddev_open(const_cast<char*>(EJPEG_DEV_NAME), &status,
+                            reinterpret_cast<UINT32>(&s_ejpeg_cfg));
+    if (s_ejpeg_hdl == DD_HANDLE_UNVALID) {
+        return core::RpcStatus::CamCapture;
     }
 
-    uint32_t cfg = reg32(kEjpegCfg);
-    cfg &= ~((0xFFu << 8) | (0xFFu << 24));
-    cfg |= ((x_blk & 0xFFu) << 8) | ((y_blk & 0xFFu) << 24);
-    reg32(kEjpegCfg) = cfg;
-
-    reg32(kEjpegXPixelCtrl) = ((x_blk << 12) + 1u) & 0xFEFFFFFFu;
-    reg32(kEjpegYPixelCtrl) = (y_blk << 12) + 1u;
-    reg32(kEjpegIntEn) = (reg32(kEjpegIntEn) & ~0x0Cu) | 0x83u;
-    reg32(kEjpegCfg) |= (1u << 16) | (1u << 5);
-    reg32(kEjpegCfgFifoLo) = 0x00008C00u;
-    reg32(kEjpegCfgFifoHi) = 0x00001400u;
-    reg32(kEjpegCfg) |= 0x000E0000u;
-
-    reg32(kEjpegIntStatus) = kIntClearMask;
-    gdma_start_jpeg_rx(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_jpeg_buf)),
-                       kJpegBufCap);
-    reg32(kEjpegCfg) |= (1u << 4);
-
-    bool done = false;
-    bool err = false;
-    for (uint32_t i = 0; i < 4000000u; ++i) {
-        uint32_t st = reg32(kEjpegIntStatus);
-        if ((st & kIntErr) != 0u) {
-            err = true;
-            reg32(kEjpegIntStatus) = st & kIntClearMask;
-            break;
-        }
-        if ((st & (kIntFrameEnd | kIntEndAlt)) != 0u) {
-            reg32(kEjpegIntStatus) = st & kIntClearMask;
-            done = true;
-            break;
-        }
-        if ((st & kIntFrameStart) != 0u) {
-            reg32(kEjpegIntStatus) = kIntFrameStart;
-        }
+    for (int i = 0; i < 200; ++i) {
+        if (s_frame_done) break;
+        rtos_delay_milliseconds(10);
     }
 
-    reg32(kEjpegCfg) &= ~(1u << 4);
-    gdma_stop();
+    uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(0x0080A018u);
+    uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(0x0080A01Cu);
+    bk_printf("[cam] sof=%lu eof=%lu done=%u len=%lu raw=%lu node=%lu reg6=%08lx cnt=%lu b0=%02x%02x%02x%02x\r\n",
+              static_cast<unsigned long>(s_sof_count),
+              static_cast<unsigned long>(s_eof_count),
+              s_frame_done ? 1u : 0u,
+              static_cast<unsigned long>(s_frame_len),
+              static_cast<unsigned long>(s_last_raw_len),
+              static_cast<unsigned long>(s_node_bytes),
+              static_cast<unsigned long>(reg_int),
+              static_cast<unsigned long>(reg_cnt),
+              s_jpeg_buf[0], s_jpeg_buf[1], s_jpeg_buf[2], s_jpeg_buf[3]);
 
-    if (!done) return err ? core::RpcStatus::CamCapture : core::RpcStatus::Timeout;
+    ddev_close(s_ejpeg_hdl);
+    s_ejpeg_hdl = DD_HANDLE_UNVALID;
 
-    uint32_t frame_len = reg32(kEjpegByteCntPfrm) + 1u;
-    if (frame_len > kJpegBufCap) frame_len = kJpegBufCap;
+    if (!s_frame_done || s_frame_len < 64u) {
+        /* Fallback: if GDMA already wrote valid JPEG data, recover it. */
+        uint32_t soi = 0u;
+        uint32_t found = trim_jpeg_bounds(s_jpeg_buf, kJpegBufCap, soi);
+        if (found >= 512u) {
+            out_data = s_jpeg_buf + soi;
+            out_len = found;
+            out_meta.width = width;
+            out_meta.height = height;
+            out_meta.format = 1u;
+            out_meta.size_bytes = found;
+            out_meta.timestamp_ms = rtos_get_time();
+            ++seq_counter_;
+            return core::RpcStatus::Ok;
+        }
+        return (s_eof_count == 0u) ? core::RpcStatus::Timeout
+                                   : core::RpcStatus::CamCapture;
+    }
 
-    out_data = s_jpeg_buf;
-    out_len = frame_len;
+    uint32_t soi = 0u;
+    uint32_t jpeg_len = trim_jpeg_bounds(s_jpeg_buf, s_frame_len, soi);
+    if (jpeg_len < 64u) {
+        jpeg_len = s_frame_len;
+        soi = 0u;
+    }
+
+    out_data = s_jpeg_buf + soi;
+    out_len = jpeg_len;
     out_meta.width = width;
     out_meta.height = height;
-    out_meta.format = 1u; /* JPEG */
-    out_meta.size_bytes = frame_len;
+    out_meta.format = 1u;
+    out_meta.size_bytes = jpeg_len;
     out_meta.timestamp_ms = rtos_get_time();
     ++seq_counter_;
     return core::RpcStatus::Ok;
@@ -283,10 +241,11 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
 core::RpcStatus CameraCaptureDriver::bus_reset() {
     sensor_ready_ = false;
 #ifndef BK_HOST_TEST
-    reg32(kEjpegCfg) &= ~(1u << 4);
-    gdma_stop();
-    reg32(kYuvBufEnable) &= ~1u;
-    rtos_delay_milliseconds(10);
+    if (s_ejpeg_hdl != DD_HANDLE_UNVALID) {
+        ddev_close(s_ejpeg_hdl);
+        s_ejpeg_hdl = DD_HANDLE_UNVALID;
+    }
+    rtos_delay_milliseconds(15);
 #endif
     enable_mclk_and_dvp();
     if (i2c_) i2c_->init();

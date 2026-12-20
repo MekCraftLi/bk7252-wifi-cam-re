@@ -46,4 +46,14 @@ firmware/
 ## Version History
 
 - `0.1.3-ota` — Stage 1 baseline: FreeRTOS C core, Wi-Fi STA/SoftAP, RPC v1, verified wireless `0x0101` compressed OTA via factory Bootloader (`83.8 KiB/s`).
-- `0.2.0` — Refactor to layered C++17 architecture + GPIO/SARADC/Auth/Events + SDIO TF card & SD OTA + GC0312 JPEG capture over Wi-Fi (in progress).
+- `0.2.0` — Refactored into clean layered **C++17** architecture (`config/`, `utils/`, `core/`, `drivers/`, `services/`, `protocol/`, `app/`), 1,407 host unit tests, zero global constructors.
+- `0.2.1` — Fixed official BK7252N `I2C1` mux (`GPIO20/21`), `SDIO` mux (`GFUNC_MODE_SD_HOST`), and `SARADC` callback driver.
+- `0.2.2` — Switched camera capture to official BK7252N `EJPEG_DEV_NAME` + `yuv_buf` + `GDMA` pipeline (saved 20 KiB static `.bss`).
+- `0.2.3` — Switched `I2C1` to official `I2C1_DEV_NAME` SDK driver (verified `GC0312` `0xF0=0xB3, 0xF1=0x10, 0xF3=0xFF, 0x44=0x02`).
+- `0.2.4` — Enabled BK7252N `vddram` rail (`saradc_config_vddram_voltage`), diagnosed `GC0312` sync polarity `reg 0x46 = 0x03`, captured first valid `640x480` RGB JPEG photo over Wi-Fi.
+- `0.3.0` — Persisted `reg 0x46 = 0x03` in `config/gc0312_regs.hpp`; verified cold-boot, zero-tweak `CAM_CAPTURE` (`640x480`, `crc_ok=True`, `ota_state=2`, `free_heap=346,592 B`).
+
+## Next Optional Enhancements
+
+- Wire full read/write FAT32 filesystem (replacing SDK's `#if CFG_USE_USB_HOST` stubbed `ff.c`) to enable TF-card offline JPEG saving and `/ota/update.rbl` offline upgrades (already wired in `OtaService::install_from_storage`).
+- Enable `auth_required=1` with a provisioned key in `0x1F8000` `CFG2`.

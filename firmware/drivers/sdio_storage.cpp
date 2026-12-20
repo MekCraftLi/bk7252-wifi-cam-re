@@ -8,6 +8,8 @@
 extern "C" {
 #include "include.h"
 #include "diskio.h"
+#include "drv_model_pub.h"
+#include "gpio_pub.h"
 #include "rtos_pub.h"
 }
 #endif
@@ -76,10 +78,9 @@ static int sdio_cmd(uint8_t idx, uint32_t arg, bool wait_rsp, bool check_crc,
 }
 
 static void mux_sdio_pins() {
-    /* BK7252N SDIO host: GPIO14..GPIO19 (CLK/CMD/D0..D3) 2nd func w/ pull-up. */
-    for (uint32_t pin = 14u; pin <= 19u; ++pin) {
-        reg32(config::kMmioGpioBase + 4u * pin) = 0x78u;
-    }
+    /* Official BK7252N SDK mux: configures GPIO14..19 + GPIO_FUNC_CFG_MISC. */
+    UINT32 param = GFUNC_MODE_SD_HOST;
+    sddev_control(const_cast<char*>(GPIO_DEV_NAME), CMD_GPIO_ENABLE_SECOND, &param);
 }
 
 static bool sdio_read_block(uint32_t blk, uint8_t* buf512) {
