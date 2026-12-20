@@ -10,6 +10,7 @@ extern "C" {
 #include "saradc_pub.h"
 extern void saradc_config_param_init(saradc_desc_t* p_ADC_drv_desc);
 extern void saradc_ensure_close(void);
+extern UINT32 saradc_check_busy(void);
 extern float saradc_calculate(UINT16 adc_val);
 }
 #endif
@@ -20,6 +21,7 @@ namespace bk::drivers {
 static volatile bool s_adc_done = false;
 static saradc_desc_t s_adc_desc;
 static UINT16 s_adc_buf[8];
+static beken_mutex_t s_adc_mutex = nullptr;
 
 static void adc_isr_cb() {
     if (s_adc_desc.current_sample_data_cnt >= s_adc_desc.data_buff_size) {
@@ -28,17 +30,30 @@ static void adc_isr_cb() {
 }
 #endif
 
-void SaradcDriver::init() { initialized_ = true; }
+void SaradcDriver::init() {
+#ifndef BK_HOST_TEST
+    if (s_adc_mutex == nullptr) {
+        (void)rtos_init_mutex(&s_adc_mutex);
+    }
+#endif
+    initialized_ = true;
+}
 
 bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
     out = core::BatteryReading{};
     out.channel = channel;
 #ifndef BK_HOST_TEST
     if (!initialized_) init();
+    if (s_adc_mutex != nullptr) {
+        rtos_lock_mutex(&s_adc_mutex);
+    }
 
-    /* Retry up to 3 times in case temp_detect temporarily owns SARADC. */
+    /* Retry up to 4 times in case temp_detect temporarily owns SARADC. */
     bool ok = false;
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    UINT32 last_status = 0;
+    UINT32 last_busy = 0;
+    DD_HANDLE last_hdl = DD_HANDLE_UNVALID;
+    for (int attempt = 0; attempt < 4; ++attempt) {
         UINT32 status = 0;
         s_adc_done = false;
         saradc_config_param_init(&s_adc_desc);
@@ -51,10 +66,23 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
         s_adc_desc.all_done = 0;
         s_adc_desc.p_Int_Handler = adc_isr_cb;
 
-        DD_HANDLE hdl = ddev_open(const_cast<char*>(SARADC_DEV_NAME), &status,
-                                  reinterpret_cast<UINT32>(&s_adc_desc));
-        if (hdl == DD_HANDLE_UNVALID) {
-            rtos_delay_milliseconds(8);
+        DD_HANDLE hdl = DD_HANDLE_UNVALID;
+        GLOBAL_INT_DECLARATION();
+        GLOBAL_INT_DISABLE();
+        last_busy = saradc_check_busy();
+        if (last_busy == 0u) {
+            hdl = ddev_open(const_cast<char*>(SARADC_DEV_NAME), &status,
+                            reinterpret_cast<UINT32>(&s_adc_desc));
+        }
+        GLOBAL_INT_RESTORE();
+        last_hdl = hdl;
+        last_status = status;
+
+        if (hdl == DD_HANDLE_UNVALID || status != 0u) {
+            if (hdl != DD_HANDLE_UNVALID) {
+                ddev_close(hdl);
+            }
+            rtos_delay_milliseconds(10);
             continue;
         }
 
@@ -70,10 +98,23 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
             ok = true;
             break;
         }
-        rtos_delay_milliseconds(8);
+        rtos_delay_milliseconds(10);
     }
 
-    if (!ok) return false;
+    if (!ok) {
+        bk_printf("[adc] ch%u failed busy=%lu hdl=%lu st=%lu cnt=%lu has=%u done=%u\r\n",
+                  static_cast<unsigned>(channel),
+                  static_cast<unsigned long>(last_busy),
+                  static_cast<unsigned long>(last_hdl),
+                  static_cast<unsigned long>(last_status),
+                  static_cast<unsigned long>(s_adc_desc.current_sample_data_cnt),
+                  static_cast<unsigned>(s_adc_desc.has_data),
+                  static_cast<unsigned>(s_adc_desc.all_done));
+        if (s_adc_mutex != nullptr) {
+            rtos_unlock_mutex(&s_adc_mutex);
+        }
+        return false;
+    }
 
     uint32_t sum = 0;
     uint32_t cnt = (s_adc_desc.current_sample_data_cnt >= 5) ? 4u : 1u;
@@ -97,6 +138,9 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
     }
     out.millivolts = static_cast<uint16_t>(pin_mv > 65535u ? 65535u : pin_mv);
     out.valid = 1;
+    if (s_adc_mutex != nullptr) {
+        rtos_unlock_mutex(&s_adc_mutex);
+    }
     return true;
 #else
     (void)channel;

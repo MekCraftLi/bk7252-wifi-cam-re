@@ -61,8 +61,9 @@ static void on_end_frame() {
 }
 
 static uint32_t trim_jpeg_bounds(const uint8_t* buf, uint32_t len,
-                                 uint32_t& out_start) {
+                                 uint32_t& out_start, bool& out_has_eoi) {
     out_start = 0u;
+    out_has_eoi = false;
     if (!buf || len < 4u) return 0u;
     uint32_t soi = 0u;
     bool found_soi = false;
@@ -77,6 +78,7 @@ static uint32_t trim_jpeg_bounds(const uint8_t* buf, uint32_t len,
     for (uint32_t i = len - 2u; i > soi + 1u; --i) {
         if (buf[i] == 0xFFu && buf[i + 1u] == 0xD9u) {
             out_start = soi;
+            out_has_eoi = true;
             return (i + 2u) - soi;
         }
     }
@@ -151,88 +153,81 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
     uint32_t width = (param_.width == 320u) ? 320u : 640u;
     uint32_t height = (param_.height == 240u) ? 240u : 480u;
 
-    std::memset(s_jpeg_buf, 0, kJpegBufCap);
-    std::memset(&s_ejpeg_cfg, 0, sizeof(s_ejpeg_cfg));
-    s_ejpeg_cfg.rxbuf = s_jpeg_buf;
-    s_ejpeg_cfg.rxbuf_len = static_cast<UINT16>(kJpegBufCap);
-    s_ejpeg_cfg.node_len = kJpegBufCap;
-    s_ejpeg_cfg.x_pixel = static_cast<UINT16>(width >> 3);
-    s_ejpeg_cfg.y_pixel = static_cast<UINT16>(height >> 3);
-    s_ejpeg_cfg.node_full_handler = on_node_full;
-    s_ejpeg_cfg.start_frame_handler = on_start_frame;
-    s_ejpeg_cfg.end_frame_handler = on_end_frame;
-    s_ejpeg_cfg.dma_channel = GDMA_CHANNEL_5;
+    /* Retry once if the first frame (e.g. after resolution switch) lacks SOI/EOI. */
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        std::memset(s_jpeg_buf, 0, kJpegBufCap);
+        std::memset(&s_ejpeg_cfg, 0, sizeof(s_ejpeg_cfg));
+        s_ejpeg_cfg.rxbuf = s_jpeg_buf;
+        s_ejpeg_cfg.rxbuf_len = static_cast<UINT16>(kJpegBufCap);
+        s_ejpeg_cfg.node_len = kJpegBufCap;
+        s_ejpeg_cfg.x_pixel = static_cast<UINT16>(width >> 3);
+        s_ejpeg_cfg.y_pixel = static_cast<UINT16>(height >> 3);
+        s_ejpeg_cfg.node_full_handler = on_node_full;
+        s_ejpeg_cfg.start_frame_handler = on_start_frame;
+        s_ejpeg_cfg.end_frame_handler = on_end_frame;
+        s_ejpeg_cfg.dma_channel = GDMA_CHANNEL_5;
 
-    s_frame_done = false;
-    s_frame_len = 0u;
-    s_sof_count = 0u;
-    s_eof_count = 0u;
-    s_node_bytes = 0u;
-    s_last_raw_len = 0u;
+        s_frame_done = false;
+        s_frame_len = 0u;
+        s_sof_count = 0u;
+        s_eof_count = 0u;
+        s_node_bytes = 0u;
+        s_last_raw_len = 0u;
 
-    UINT32 status = 0u;
-    s_ejpeg_hdl = ddev_open(const_cast<char*>(EJPEG_DEV_NAME), &status,
-                            reinterpret_cast<UINT32>(&s_ejpeg_cfg));
-    if (s_ejpeg_hdl == DD_HANDLE_UNVALID) {
-        return core::RpcStatus::CamCapture;
-    }
+        UINT32 status = 0u;
+        s_ejpeg_hdl = ddev_open(const_cast<char*>(EJPEG_DEV_NAME), &status,
+                                reinterpret_cast<UINT32>(&s_ejpeg_cfg));
+        if (s_ejpeg_hdl == DD_HANDLE_UNVALID) {
+            return core::RpcStatus::CamCapture;
+        }
 
-    for (int i = 0; i < 200; ++i) {
-        if (s_frame_done) break;
-        rtos_delay_milliseconds(10);
-    }
+        for (int i = 0; i < 200; ++i) {
+            if (s_frame_done) break;
+            rtos_delay_milliseconds(10);
+        }
 
-    uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(0x0080A018u);
-    uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(0x0080A01Cu);
-    bk_printf("[cam] sof=%lu eof=%lu done=%u len=%lu raw=%lu node=%lu reg6=%08lx cnt=%lu b0=%02x%02x%02x%02x\r\n",
-              static_cast<unsigned long>(s_sof_count),
-              static_cast<unsigned long>(s_eof_count),
-              s_frame_done ? 1u : 0u,
-              static_cast<unsigned long>(s_frame_len),
-              static_cast<unsigned long>(s_last_raw_len),
-              static_cast<unsigned long>(s_node_bytes),
-              static_cast<unsigned long>(reg_int),
-              static_cast<unsigned long>(reg_cnt),
-              s_jpeg_buf[0], s_jpeg_buf[1], s_jpeg_buf[2], s_jpeg_buf[3]);
+        uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(0x0080A018u);
+        uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(0x0080A01Cu);
+        bk_printf("[cam] try=%d sof=%lu eof=%lu done=%u len=%lu raw=%lu node=%lu reg6=%08lx cnt=%lu b0=%02x%02x%02x%02x\r\n",
+                  attempt,
+                  static_cast<unsigned long>(s_sof_count),
+                  static_cast<unsigned long>(s_eof_count),
+                  s_frame_done ? 1u : 0u,
+                  static_cast<unsigned long>(s_frame_len),
+                  static_cast<unsigned long>(s_last_raw_len),
+                  static_cast<unsigned long>(s_node_bytes),
+                  static_cast<unsigned long>(reg_int),
+                  static_cast<unsigned long>(reg_cnt),
+                  s_jpeg_buf[0], s_jpeg_buf[1], s_jpeg_buf[2], s_jpeg_buf[3]);
 
-    ddev_close(s_ejpeg_hdl);
-    s_ejpeg_hdl = DD_HANDLE_UNVALID;
+        ddev_close(s_ejpeg_hdl);
+        s_ejpeg_hdl = DD_HANDLE_UNVALID;
 
-    if (!s_frame_done || s_frame_len < 64u) {
-        /* Fallback: if GDMA already wrote valid JPEG data, recover it. */
+        uint32_t search_len = (s_frame_done && s_frame_len >= 64u)
+                                  ? s_frame_len
+                                  : kJpegBufCap;
         uint32_t soi = 0u;
-        uint32_t found = trim_jpeg_bounds(s_jpeg_buf, kJpegBufCap, soi);
-        if (found >= 512u) {
+        bool has_eoi = false;
+        uint32_t jpeg_len = trim_jpeg_bounds(s_jpeg_buf, search_len, soi, has_eoi);
+        if (has_eoi && jpeg_len >= 512u) {
             out_data = s_jpeg_buf + soi;
-            out_len = found;
+            out_len = jpeg_len;
             out_meta.width = width;
             out_meta.height = height;
             out_meta.format = 1u;
-            out_meta.size_bytes = found;
+            out_meta.size_bytes = jpeg_len;
             out_meta.timestamp_ms = rtos_get_time();
             ++seq_counter_;
             return core::RpcStatus::Ok;
         }
-        return (s_eof_count == 0u) ? core::RpcStatus::Timeout
-                                   : core::RpcStatus::CamCapture;
+        /* Retry once after a brief settle if this frame had no valid SOI/EOI. */
+        if (attempt == 0) {
+            rtos_delay_milliseconds(20);
+        }
     }
 
-    uint32_t soi = 0u;
-    uint32_t jpeg_len = trim_jpeg_bounds(s_jpeg_buf, s_frame_len, soi);
-    if (jpeg_len < 64u) {
-        jpeg_len = s_frame_len;
-        soi = 0u;
-    }
-
-    out_data = s_jpeg_buf + soi;
-    out_len = jpeg_len;
-    out_meta.width = width;
-    out_meta.height = height;
-    out_meta.format = 1u;
-    out_meta.size_bytes = jpeg_len;
-    out_meta.timestamp_ms = rtos_get_time();
-    ++seq_counter_;
-    return core::RpcStatus::Ok;
+    return (s_eof_count == 0u) ? core::RpcStatus::Timeout
+                               : core::RpcStatus::CamCapture;
 #else
     return core::RpcStatus::CamCapture;
 #endif

@@ -215,6 +215,13 @@ void bkr1_set_uart_rpc_active(bool active) {
 extern "C" void __wrap_ble_entry(void) {}
 extern "C" int cli_init(void) { return 0; }
 
+static bool is_sdk_spam(const char* buf, size_t len) {
+    if (len == 1u && buf[0] == 'i') return true;
+    if (len == 2u && buf[0] == 'i' && (buf[1] == '\n' || buf[1] == '\r')) return true;
+    if (len == 3u && buf[0] == 'i' && buf[1] == '\r' && buf[2] == '\n') return true;
+    return false;
+}
+
 /* Mirror SDK bk_printf into LogService ring buffer; silence UART1 during RPC. */
 extern "C" int __wrap_bk_printf(const char* fmt, ...) {
     va_list ap;
@@ -225,8 +232,10 @@ extern "C" int __wrap_bk_printf(const char* fmt, ...) {
         size_t len = (static_cast<size_t>(n) < sizeof(s_printf_buf))
                          ? static_cast<size_t>(n)
                          : (sizeof(s_printf_buf) - 1u);
-        g_log.log_raw(bk::core::LogLevel::Info,
-                      reinterpret_cast<const uint8_t*>(s_printf_buf), len);
+        if (!is_sdk_spam(s_printf_buf, len)) {
+            g_log.log_raw(bk::core::LogLevel::Info,
+                          reinterpret_cast<const uint8_t*>(s_printf_buf), len);
+        }
         if (!s_uart_rpc_active) {
             return __real_bk_printf("%s", s_printf_buf);
         }

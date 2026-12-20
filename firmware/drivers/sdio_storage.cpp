@@ -17,6 +17,7 @@ typedef struct {
     uint32_t relative_card_addr;
 } bk_sd_card_info_abi_t;
 
+bk_err_t bk_sdio_host_driver_init(void);
 bk_err_t bk_sd_card_init(void);
 bk_err_t bk_sd_card_read_blocks(uint8_t* data, uint32_t block_addr,
                                 uint32_t block_num);
@@ -85,17 +86,29 @@ core::RpcStatus SdioStorageDriver::mount() {
     total_kb_ = 0u;
     free_kb_ = 0u;
 
+    bk_err_t drv_rc = bk_sdio_host_driver_init();
+    if (drv_rc != BK_OK) {
+        bk_printf("[sd] host_driver_init failed rc=%d\r\n", static_cast<int>(drv_rc));
+        return core::RpcStatus::NoCard;
+    }
+
     bk_err_t rc = bk_sd_card_init();
     if (rc != BK_OK) {
+        bk_printf("[sd] card_init failed rc=%d\r\n", static_cast<int>(rc));
         return core::RpcStatus::NoCard;
     }
 
     uint32_t sectors = bk_sd_card_get_card_size();
     total_kb_ = sectors / 2u;
+    bk_printf("[sd] card_init ok sectors=%lu (%lu KiB)\r\n",
+              static_cast<unsigned long>(sectors),
+              static_cast<unsigned long>(total_kb_));
 
     s_fs.bind(sd_read_block, sd_write_block, sd_sync, nullptr);
     core::RpcStatus st = s_fs.mount();
     if (st != core::RpcStatus::Ok) {
+        bk_printf("[sd] fat32 mount failed st=%u\r\n",
+                  static_cast<unsigned>(st));
         return st;
     }
     free_kb_ = static_cast<uint32_t>(s_fs.free_bytes() / 1024u);
