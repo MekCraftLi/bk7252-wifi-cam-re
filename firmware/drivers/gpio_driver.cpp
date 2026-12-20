@@ -33,7 +33,12 @@ void GpioDriver::init() {
 bool GpioDriver::read_pin(uint8_t pin) {
 #ifndef BK_HOST_TEST
     if (pin >= 40u) return false;
-    return (gpio_reg(pin) & kGpioBitInput) != 0u;
+    uint32_t v = gpio_reg(pin);
+    /* Output-only pins have their input buffer disabled; report output latch. */
+    if (pin == config::kPinLedBlue || pin == config::kPinIrLed) {
+        return (v & kGpioBitOutput) != 0u;
+    }
+    return (v & kGpioBitInput) != 0u;
 #else
     (void)pin;
     return false;

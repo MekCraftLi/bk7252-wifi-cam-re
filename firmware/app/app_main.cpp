@@ -4,6 +4,7 @@
 
 #include "config/app_config.hpp"
 #include "config/board_config.hpp"
+#include "config/storage_layout.hpp"
 #include "drivers/camera_capture.hpp"
 #include "drivers/fault_hook.hpp"
 #include "drivers/flash_driver.hpp"
@@ -21,6 +22,8 @@
 #include "services/log_service.hpp"
 #include "services/monitor_service.hpp"
 #include "services/ota_service.hpp"
+#include "services/watchdog_service.hpp"
+#include "utils/byte_order.hpp"
 
 #ifdef BK_HAS_LOCAL_WIFI_CFG
 #include "base/local_wifi_cfg.h"
@@ -38,6 +41,7 @@ extern int __real_bk_printf(const char* fmt, ...);
 extern void rpc_uart1_task(void* arg);
 extern void rpc_tcp_task(void* arg);
 extern void rpc_udp_task(void* arg);
+extern void transport_update_sysinfo_snapshot(const uint8_t data[76]);
 }
 
 /* --- Global concrete instances (constexpr default ctors -> ZERO .init_array!) --- */
@@ -58,6 +62,7 @@ bk::services::OtaService g_ota;
 bk::services::AuthService g_auth;
 bk::services::MonitorService g_monitor;
 bk::services::CameraService g_camera_svc;
+bk::services::WatchdogService g_watchdog;
 
 bk::protocol::RpcDispatcher g_dispatcher;
 beken_mutex_t g_rpc_mutex = nullptr;
@@ -137,6 +142,33 @@ bk::core::RpcStatus ota_pending_cb(void* ctx, const char* version) {
     return bg ? bg->set_ota_pending(version) : bk::core::RpcStatus::BadArg;
 }
 
+void publish_sysinfo_snapshot() {
+    uint8_t out[76]{};
+    const char* ver = bk::config::kFirmwareVersion;
+    size_t vn = std::strlen(ver);
+    if (vn > 23u) vn = 23u;
+    std::memcpy(out, ver, vn);
+    bk::utils::wr32_le(out + 24, rtos_get_time());
+    const auto& bs = g_boot_guard.state();
+    bk::utils::wr32_le(out + 28, bs.last_reset_reason);
+    bk::utils::wr16_le(out + 32, bs.fail_cnt);
+    out[34] = g_boot_guard.is_safe_mode() ? 1u : 0u;
+    out[35] = static_cast<uint8_t>(bs.ota_state);
+    bk::utils::wr32_le(out + 36, bs.safe_mode_flags);
+    bk::drivers::WifiStatus ws{};
+    g_wifi.get_status(ws);
+    out[40] = ws.mode;
+    out[41] = ws.connected;
+    out[42] = static_cast<uint8_t>(ws.rssi);
+    out[43] = g_config.config().auth_required ? 1u : 0u;
+    std::memcpy(out + 44, ws.ip, 4u);
+    std::memcpy(out + 48, ws.mac, 6u);
+    bk::utils::wr16_le(out + 54, g_config.config().rpc_port);
+    bk::utils::wr32_le(out + 56, static_cast<uint32_t>(xPortGetFreeHeapSize()));
+    bk::utils::wr32_le(out + 60, bk::config::kOtaDlSize);
+    transport_update_sysinfo_snapshot(out);
+}
+
 void supervisor_task(void*) {
     static constexpr uint32_t kConfirmAfterMs = 15000u;
     uint32_t start_ms = rtos_get_time();
@@ -144,6 +176,7 @@ void supervisor_task(void*) {
 
     for (;;) {
         g_wifi.poll(g_config.config());
+        publish_sysinfo_snapshot();
         if (!confirmed && (rtos_get_time() - start_ms >= kConfirmAfterMs)) {
             g_boot_guard.confirm_healthy();
             confirmed = true;
@@ -156,7 +189,18 @@ void supervisor_task(void*) {
 void monitor_task(void*) {
     for (;;) {
         g_monitor.poll();
+        g_watchdog.kick_monitor(rtos_get_time());
         rtos_delay_milliseconds(250);
+    }
+}
+
+void wdt_guard_task(void*) {
+    for (;;) {
+        rtos_delay_milliseconds(1000);
+        auto reason = g_watchdog.check(rtos_get_time());
+        if (reason != bk::services::HangReason::None) {
+            bk_reboot();
+        }
     }
 }
 
@@ -265,7 +309,9 @@ extern "C" void user_main(void) {
     g_dispatcher.init(deps);
 
     rtos_init_mutex(&g_rpc_mutex);
+    g_watchdog.init(rtos_get_time());
     g_wifi.start(g_config.config());
+    publish_sysinfo_snapshot();
 
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "bkr1_sup",
                        supervisor_task, bk::config::kStackSupervisor, 0);
@@ -277,4 +323,6 @@ extern "C" void user_main(void) {
                        rpc_tcp_task, bk::config::kStackRpcTcp, 0);
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "rpc_udp",
                        rpc_udp_task, bk::config::kStackRpcUdp, 0);
+    rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY + 1, "bkr1_wdt",
+                       wdt_guard_task, 1024, 0);
 }

@@ -83,6 +83,7 @@ set(BK_CPP_SRCS
   drivers/i2c1_driver.cpp
   drivers/gc0312_driver.cpp
   drivers/camera_capture.cpp
+  drivers/fat32_fs.cpp
   drivers/sdio_storage.cpp
   drivers/wifi_driver.cpp
   app/app_main.cpp
