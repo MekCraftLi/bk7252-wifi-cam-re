@@ -1,0 +1,31 @@
+# Secrets & local machine configs
+**/local_wifi_cfg.h
+*.key
+*.pem
+.env
+
+# Binary dumps, raw captures, archives & build artifacts
+dump/
+datasheet/
+*.zip
+*.bin
+*.elf
+*.map
+*.rbl
+*.jpg
+*.jpeg
+*.png
+build/
+**/__pycache__/
+*.pyc
+*.o
+*.a
+*.d
+
+# Agent scratch metadata
+.agents/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+*.swp
