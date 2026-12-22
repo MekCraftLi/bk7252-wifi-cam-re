@@ -2,6 +2,7 @@
 
 #include <cstring>
 
+#include "../utils/battery.hpp"
 #include "../utils/byte_order.hpp"
 
 namespace bk::services {
@@ -20,6 +21,8 @@ void MonitorService::init(core::IGpioDriver* gpio, core::ISaradcDriver* adc,
     gpio_initialized_ = false;
     sd_initialized_ = false;
     prev_sd_mounted_ = false;
+    battery_mv_ = 0u;
+    battery_percent_ = 100u;
     std::memset(&snapshot_, 0, sizeof(snapshot_));
     std::memset(prev_inputs_, 0, sizeof(prev_inputs_));
 }
@@ -79,6 +82,9 @@ void MonitorService::poll() noexcept {
         core::BatteryReading reading{};
         if (adc_->read(config::kAdcBatteryChannel, reading) &&
             reading.valid != 0u) {
+            battery_mv_ = reading.millivolts;
+            battery_percent_ = utils::battery_percent_from_mv(
+                reading.millivolts, snapshot_.charge_status != 0u);
             const uint32_t release_mv =
                 static_cast<uint32_t>(low_threshold_mv_) + hysteresis_mv_;
             if (!battery_low_ &&

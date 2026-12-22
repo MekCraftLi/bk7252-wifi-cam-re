@@ -23,6 +23,7 @@
 #include "services/monitor_service.hpp"
 #include "services/ota_service.hpp"
 #include "services/watchdog_service.hpp"
+#include "utils/battery.hpp"
 #include "utils/byte_order.hpp"
 
 #ifdef BK_HAS_LOCAL_WIFI_CFG
@@ -212,6 +213,18 @@ void wdt_guard_task(void*) {
     }
 }
 
+void led_blink_task(void*) {
+    rtos_delay_milliseconds(200);
+    for (;;) {
+        g_gpio.write_pin(bk::config::kPinLedBlue, true);
+        rtos_delay_milliseconds(bk::utils::kBatteryLedOnMs);
+        g_gpio.write_pin(bk::config::kPinLedBlue, false);
+        const uint32_t off_ms =
+            bk::utils::battery_led_off_ms(g_monitor.battery_percent());
+        rtos_delay_milliseconds(off_ms);
+    }
+}
+
 }  // namespace
 
 void bkr1_set_uart_rpc_active(bool active) {
@@ -344,4 +357,6 @@ extern "C" void user_main(void) {
                        rpc_udp_task, bk::config::kStackRpcUdp, 0);
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY + 1, "bkr1_wdt",
                        wdt_guard_task, 1024, 0);
+    rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "bkr1_led",
+                       led_blink_task, 1024, 0);
 }

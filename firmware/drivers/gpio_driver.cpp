@@ -12,6 +12,7 @@ static inline volatile uint32_t& gpio_reg(uint8_t pin) noexcept {
 }
 
 static constexpr uint32_t kGpioModeInPu = 0x3Cu;
+static constexpr uint32_t kGpioModeInPd = 0x2Cu;
 static constexpr uint32_t kGpioModeOut = 0x00u;
 static constexpr uint32_t kGpioBitInput = (1u << 0);
 static constexpr uint32_t kGpioBitOutput = (1u << 1);
@@ -22,10 +23,10 @@ void GpioDriver::init() {
     gpio_reg(config::kPinLedBlue) = kGpioModeOut;
     gpio_reg(config::kPinIrLed) = kGpioModeOut;
 
-    /* Inputs with pull-up: keys, charge status, SD detect. */
+    /* Inputs with pull-up: keys, SD detect; pull-down: USB charge detect. */
     gpio_reg(config::kPinKeyMain) = kGpioModeInPu;
     gpio_reg(config::kPinKeySafeMode) = kGpioModeInPu;
-    gpio_reg(config::kPinChargeStatus) = kGpioModeInPu;
+    gpio_reg(config::kPinChargeStatus) = kGpioModeInPd;
     gpio_reg(config::kPinSdDetect) = kGpioModeInPu;
 #endif
 }

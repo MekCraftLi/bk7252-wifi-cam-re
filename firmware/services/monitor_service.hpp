@@ -30,6 +30,8 @@ class MonitorService {
           gpio_initialized_(false),
           sd_initialized_(false),
           prev_sd_mounted_(false),
+          battery_mv_(0u),
+          battery_percent_(100u),
           snapshot_{},
           prev_inputs_{} {}
 
@@ -42,6 +44,9 @@ class MonitorService {
     void poll() noexcept;
 
     bool battery_low() const noexcept { return battery_low_; }
+    uint16_t battery_mv() const noexcept { return battery_mv_; }
+    uint8_t battery_percent() const noexcept { return battery_percent_; }
+    bool charging() const noexcept { return snapshot_.charge_status != 0u; }
     const core::GpioSnapshot& snapshot() const noexcept { return snapshot_; }
 
    private:
@@ -58,6 +63,8 @@ class MonitorService {
     bool gpio_initialized_;
     bool sd_initialized_;
     bool prev_sd_mounted_;
+    uint16_t battery_mv_;
+    uint8_t battery_percent_;
     core::GpioSnapshot snapshot_;
     uint8_t prev_inputs_[4];
 };

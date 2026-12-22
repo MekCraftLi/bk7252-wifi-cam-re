@@ -20,6 +20,7 @@
 #include "../services/log_service.hpp"
 #include "../services/monitor_service.hpp"
 #include "../services/ota_service.hpp"
+#include "../utils/battery.hpp"
 #include "../utils/byte_order.hpp"
 #include "../utils/crc.hpp"
 #include "../utils/ring_buffer.hpp"
@@ -2954,6 +2955,44 @@ static void test_rpc_dispatcher() {
     std::printf("[OK] RpcDispatcher end-to-end (all 0x00xx..0x05xx groups)\n");
 }
 
+void test_battery_curve_and_led() {
+    using bk::utils::battery_led_off_ms;
+    using bk::utils::battery_percent_from_mv;
+
+    /* Discharge curve boundaries & midpoint. */
+    CHECK(battery_percent_from_mv(1500u, false) == 0u);
+    CHECK(battery_percent_from_mv(1612u, false) == 0u);
+    CHECK(battery_percent_from_mv(2348u, false) == 5u);
+    CHECK(battery_percent_from_mv(2452u, false) == 10u);
+    CHECK(battery_percent_from_mv(2502u, false) == 20u);
+    CHECK(battery_percent_from_mv(2582u, false) == 50u);
+    CHECK(battery_percent_from_mv(2670u, false) == 80u);
+    CHECK(battery_percent_from_mv(2740u, false) == 100u);
+    CHECK(battery_percent_from_mv(2800u, false) == 100u);
+    CHECK(battery_percent_from_mv(2522u, false) == 25u);
+
+    /* Charge curve boundaries & midpoint. */
+    CHECK(battery_percent_from_mv(2400u, true) == 0u);
+    CHECK(battery_percent_from_mv(2500u, true) == 0u);
+    CHECK(battery_percent_from_mv(2760u, true) == 5u);
+    CHECK(battery_percent_from_mv(2805u, true) == 15u);
+    CHECK(battery_percent_from_mv(2840u, true) == 40u);
+    CHECK(battery_percent_from_mv(2875u, true) == 65u);
+    CHECK(battery_percent_from_mv(2905u, true) == 88u);
+    CHECK(battery_percent_from_mv(2924u, true) == 100u);
+    CHECK(battery_percent_from_mv(3000u, true) == 100u);
+
+    /* LED timing: 500 ms ON, 1000 ms OFF @ 100%, 200 ms OFF @ 20%. */
+    CHECK(bk::utils::kBatteryLedOnMs == 500u);
+    CHECK(battery_led_off_ms(100u) == 1000u);
+    CHECK(battery_led_off_ms(50u) == 500u);
+    CHECK(battery_led_off_ms(20u) == 200u);
+    CHECK(battery_led_off_ms(5u) == 50u);
+    CHECK(battery_led_off_ms(0u) == 50u);
+
+    std::printf("[OK] Battery curve & LED blink timing\n");
+}
+
 int main() {
     test_gc0312_and_board_config();
     test_storage_layout();
@@ -2968,6 +3007,7 @@ int main() {
     test_camera_service();
     test_rpc_stream_rx();
     test_rpc_dispatcher();
+    test_battery_curve_and_led();
 
     if (g_failures != 0) {
         std::printf("FAILED: %d/%d checks failed\n", g_failures, g_checks);
