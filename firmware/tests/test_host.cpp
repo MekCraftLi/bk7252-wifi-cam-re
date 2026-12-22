@@ -14,12 +14,15 @@
 #include "../protocol/rpc_dispatcher.hpp"
 #include "../protocol/rpc_stream_rx.hpp"
 #include "../services/auth_service.hpp"
+#include "../services/battery_buffer.hpp"
 #include "../services/boot_guard.hpp"
 #include "../services/camera_service.hpp"
 #include "../services/config_service.hpp"
+#include "../services/http_push.hpp"
 #include "../services/log_service.hpp"
 #include "../services/monitor_service.hpp"
 #include "../services/ota_service.hpp"
+#include "../services/sleep_policy.hpp"
 #include "../utils/battery.hpp"
 #include "../utils/byte_order.hpp"
 #include "../utils/crc.hpp"
@@ -2984,6 +2987,8 @@ void test_battery_curve_and_led() {
 
     /* LED timing: 500 ms ON, 1000 ms OFF @ 100%, 200 ms OFF @ 20%. */
     CHECK(bk::utils::kBatteryLedOnMs == 500u);
+    CHECK(bk::utils::kSafeModeLedOnMs == 80u);
+    CHECK(bk::utils::kSafeModeLedOffMs == 80u);
     CHECK(battery_led_off_ms(100u) == 1000u);
     CHECK(battery_led_off_ms(50u) == 500u);
     CHECK(battery_led_off_ms(20u) == 200u);
@@ -2991,6 +2996,171 @@ void test_battery_curve_and_led() {
     CHECK(battery_led_off_ms(0u) == 50u);
 
     std::printf("[OK] Battery curve & LED blink timing\n");
+}
+
+static void test_battery_buffer_and_sleep_policy() {
+    using bk::services::BatteryHistoryBuffer;
+    using bk::services::BatterySample;
+    using bk::services::ModeHoldDetector;
+    using bk::services::SleepInputs;
+    using bk::services::SleepPolicy;
+
+    BatteryHistoryBuffer buf;
+    CHECK(buf.empty() && buf.count() == 0u);
+    for (uint32_t i = 0u; i < 40u; ++i) {
+        buf.push(i * 30000u, static_cast<uint16_t>(2600u + i), (i % 2u) == 0u);
+    }
+    /* Capacity 32 keeps newest 32 samples (indices 8..39). */
+    CHECK(buf.count() == BatteryHistoryBuffer::kCapacity);
+    BatterySample s{};
+    CHECK(buf.at(0u, s) && s.mv == 2608u && s.uptime_ms == 8u * 30000u);
+    CHECK(buf.at(31u, s) && s.mv == 2639u);
+    CHECK(!buf.at(32u, s));
+    CHECK(buf.pop_front(10u) == 10u && buf.count() == 22u);
+    CHECK(buf.at(0u, s) && s.mv == 2618u);
+    buf.clear();
+    CHECK(buf.empty() && buf.count() == 0u);
+
+    /* ModeHoldDetector requires 3000 ms continuous hold and re-arms on release. */
+    ModeHoldDetector det(3000u);
+    CHECK(!det.update(true, 1000u));
+    CHECK(!det.update(true, 3999u));
+    CHECK(det.update(true, 4000u));
+    CHECK(!det.update(true, 5000u)); /* does not refire while held */
+    CHECK(!det.update(false, 5100u));
+    CHECK(!det.update(true, 5200u));
+    CHECK(det.update(true, 8200u));
+
+    /* SleepPolicy gating and clamping. */
+    SleepInputs in{};
+    in.sleep_enabled = true;
+    in.now_ms = 60000u;
+    in.boot_ms = 0u;
+    in.boot_grace_ms = 30000u;
+    in.next_sample_ms = 90000u;
+    in.next_push_ms = 600000u;
+    CHECK(SleepPolicy::can_sleep(in));
+    CHECK(SleepPolicy::next_sleep_ms(in, 30000u) == 30000u);
+
+    in.next_sample_ms = 72000u;
+    CHECK(SleepPolicy::next_sleep_ms(in, 30000u) == 12000u);
+
+    in.safe_mode = true;
+    CHECK(!SleepPolicy::can_sleep(in) && SleepPolicy::next_sleep_ms(in, 30000u) == 0u);
+    in.safe_mode = false;
+    in.ota_receiving = true;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.ota_receiving = false;
+    in.stream_active = true;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.stream_active = false;
+    in.mode_key_held = true;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.mode_key_held = false;
+    in.ota_window_until_ms = 65000u;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.ota_window_until_ms = 0u;
+    in.rpc_hold_until_ms = 70000u;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.rpc_hold_until_ms = 0u;
+    in.mode_wake_hold_until_ms = 62000u;
+    CHECK(!SleepPolicy::can_sleep(in));
+    in.mode_wake_hold_until_ms = 0u;
+    in.now_ms = 20000u; /* inside boot grace */
+    CHECK(!SleepPolicy::can_sleep(in));
+
+    /* SafeMode enter/exit + RpcCmd::SafeModeSet. */
+    bk::services::BootGuardService bg;
+    bg.init(nullptr);
+    CHECK(!bg.is_safe_mode());
+    bg.enter_safe_mode(bk::core::kSafeFlagManual);
+    CHECK(bg.is_safe_mode());
+    CHECK((bg.state().safe_mode_flags & bk::core::kSafeFlagManual) != 0u);
+    bg.exit_safe_mode();
+    CHECK(!bg.is_safe_mode());
+
+    bk::protocol::RpcDispatcher disp;
+    bk::protocol::DispatcherDeps deps{};
+    deps.boot_guard = &bg;
+    disp.init(deps);
+    g_link.count = 0u;
+    bk::protocol::RpcSession sess{};
+    disp.init_session(sess, "tcp", true, link_send, &g_link);
+    uint8_t frame[64];
+    size_t flen = 0u;
+    const uint8_t on_pl[1] = {1u};
+    CHECK(bk::core::encode_frame(bk::core::kRpcTypeReq,
+                                 bk::core::to_u16(RpcCmd::SafeModeSet), 0u, 11u,
+                                 on_pl, 1u, nullptr, 0u, 0u, frame, sizeof(frame),
+                                 &flen) == RpcStatus::Ok);
+    bk::core::FrameView view{};
+    CHECK(bk::core::decode_frame(frame, flen, nullptr, 0u, 0u, &view, false) ==
+          RpcStatus::Ok);
+    disp.dispatch_frame(sess, frame, view);
+    CHECK(bg.is_safe_mode());
+
+    const uint8_t off_pl[1] = {0u};
+    CHECK(bk::core::encode_frame(bk::core::kRpcTypeReq,
+                                 bk::core::to_u16(RpcCmd::SafeModeSet), 0u, 12u,
+                                 off_pl, 1u, nullptr, 0u, 0u, frame,
+                                 sizeof(frame), &flen) == RpcStatus::Ok);
+    CHECK(bk::core::decode_frame(frame, flen, nullptr, 0u, 0u, &view, false) ==
+          RpcStatus::Ok);
+    disp.dispatch_frame(sess, frame, view);
+    CHECK(!bg.is_safe_mode());
+
+    std::printf("[OK] BatteryHistoryBuffer / ModeHoldDetector / SleepPolicy / SafeModeSet\n");
+}
+
+static void test_http_push_helpers() {
+    char buf[1024];
+    const size_t gn = bk::services::build_http_get_request(
+        "192.168.10.142", 8780u, "/api/v1/status", "tok123", buf, sizeof(buf));
+    CHECK(gn > 0u);
+    CHECK(std::strstr(buf, "GET /api/v1/status HTTP/1.1\r\n") != nullptr);
+    CHECK(std::strstr(buf, "Authorization: Bearer tok123\r\n") != nullptr);
+
+    const char* resp =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
+        "{\"status\":\"ok\",\"server_time_ms\":1797942903437}";
+    CHECK(bk::services::http_response_is_2xx(resp, std::strlen(resp)));
+    CHECK(!bk::services::http_response_is_2xx("HTTP/1.1 401 Unauthorized", 25u));
+    uint64_t ts = 0u;
+    CHECK(bk::services::parse_server_time_ms(resp, std::strlen(resp), ts));
+    CHECK(ts == 1797942903437ULL);
+
+    bk::services::BatterySample samples[2] = {
+        {10000u, 2710u, 0u, 1u},
+        {40000u, 2705u, 1u, 1u},
+    };
+    const size_t jn = bk::services::build_metrics_ingest_json(
+        "cam-bk7252nl-01", samples, 2u, 1797942903437ULL, 70000u, buf,
+        sizeof(buf));
+    CHECK(jn > 0u);
+    CHECK(std::strstr(buf, "\"device_id\":\"cam-bk7252nl-01\"") != nullptr);
+    CHECK(std::strstr(buf, "\"ts\":1797942843437") != nullptr);
+    CHECK(std::strstr(buf, "\"ts\":1797942873437") != nullptr);
+
+    bk::services::CameraPushMeta meta{};
+    meta.device_id = "cam-bk7252nl-01";
+    meta.fw_version = "0.6.0";
+    meta.ip_str = "192.168.10.143";
+    meta.battery_mv = 2705u;
+    meta.charging = false;
+    meta.ir_used = true;
+    meta.safe_mode = false;
+    meta.rssi = -42;
+    meta.free_heap = 330000u;
+    meta.capture_ms = 210u;
+    const size_t hn = bk::services::build_camera_push_headers(
+        "192.168.10.142", 8780u, "/api/v1/camera/push", "tok123", 12345u, meta,
+        buf, sizeof(buf));
+    CHECK(hn > 0u);
+    CHECK(std::strstr(buf, "X-Camera-FW: 0.6.0\r\n") != nullptr);
+    CHECK(std::strstr(buf, "X-Camera-Battery-MV: 2705\r\n") != nullptr);
+    CHECK(std::strstr(buf, "Content-Length: 12345\r\n") != nullptr);
+
+    std::printf("[OK] HTTP push & metrics JSON helpers\n");
 }
 
 int main() {
@@ -3008,6 +3178,8 @@ int main() {
     test_rpc_stream_rx();
     test_rpc_dispatcher();
     test_battery_curve_and_led();
+    test_battery_buffer_and_sleep_policy();
+    test_http_push_helpers();
 
     if (g_failures != 0) {
         std::printf("FAILED: %d/%d checks failed\n", g_failures, g_checks);

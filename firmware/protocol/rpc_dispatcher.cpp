@@ -608,6 +608,38 @@ void RpcDispatcher::handle_system(RpcSession& session,
             break;
         }
 
+        case core::RpcCmd::SafeModeSet: {
+            if (view.payload_len != 1u || view.payload[0] > 2u) {
+                (void)send_resp(session, cmd, core::RpcStatus::BadLen,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            const uint8_t action = view.payload[0];
+            if (action != 2u) {
+                if (deps_.system.safe_mode_set != nullptr) {
+                    (void)deps_.system.safe_mode_set(deps_.system.ctx, action);
+                } else if (deps_.boot_guard != nullptr) {
+                    if (action == 1u) {
+                        deps_.boot_guard->enter_safe_mode(core::kSafeFlagManual);
+                    } else {
+                        deps_.boot_guard->exit_safe_mode();
+                    }
+                }
+            }
+            const bool sm =
+                (deps_.boot_guard != nullptr && deps_.boot_guard->is_safe_mode());
+            const uint32_t sf =
+                (deps_.boot_guard != nullptr)
+                    ? deps_.boot_guard->state().safe_mode_flags
+                    : 0u;
+            uint8_t resp[5];
+            resp[0] = sm ? 1u : 0u;
+            utils::wr32_le(resp + 1, sf);
+            (void)send_resp(session, cmd, core::RpcStatus::Ok, view.seq, resp,
+                            5u);
+            break;
+        }
+
         case core::RpcCmd::Reboot: {
             (void)send_resp(session, cmd, core::RpcStatus::Ok, view.seq,
                             nullptr, 0u);

@@ -12,6 +12,8 @@ inline constexpr uint8_t kPinKeyMain = 2;
 inline constexpr uint8_t kPinKeySafeMode = 12;
 inline constexpr uint8_t kPinChargeStatus = 4;
 inline constexpr uint8_t kPinSdDetect = 23;
+inline constexpr uint8_t kPinI2c1Scl = 20;
+inline constexpr uint8_t kPinI2c1Sda = 21;
 
 /* GC0312 image sensor (7-bit SCCB / I2C1 address, chip ID 0xF0:0xF1). */
 inline constexpr uint8_t kGc0312I2cAddr7 = 0x21;

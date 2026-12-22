@@ -11,8 +11,9 @@ extern "C" {
 #include "general_dma_pub.h"
 #include "jpeg_encoder_pub.h"
 #include "rtos_pub.h"
+#include "sys_ctrl_pub.h"
 extern void camera_power_on(void);
-extern int saradc_config_vddram_voltage(UINT32 mode);
+extern void saradc_disable_vddram_voltage(void);
 }
 #endif
 
@@ -97,10 +98,10 @@ void CameraCaptureDriver::bind(I2c1Driver& i2c, Gc0312Driver& sensor) noexcept {
 
 void CameraCaptureDriver::enable_mclk_and_dvp() {
 #ifndef BK_HOST_TEST
+    /* Configure 3.5V vddram power rail before clocking the sensor. */
+    saradc_config_vddram_voltage(PSRAM_VDD_3_5V);
     camera_power_on();
-    /* Matches official BK7252N camera_intf.c line 736 (vram power rail). */
-    saradc_config_vddram_voltage(1u); /* PSRAM_VDD_3_5V */
-    rtos_delay_milliseconds(30);
+    rtos_delay_milliseconds(60);
 #endif
 }
 
@@ -119,6 +120,12 @@ core::RpcStatus CameraCaptureDriver::probe(core::CameraInfo& info) {
     rtos_delay_milliseconds(30);
 #endif
     core::RpcStatus st = sensor_->probe(info);
+    if (st != core::RpcStatus::Ok) {
+#ifndef BK_HOST_TEST
+        rtos_delay_milliseconds(50);
+#endif
+        st = sensor_->probe(info);
+    }
     if (st == core::RpcStatus::Ok && !sensor_ready_) {
         st = sensor_->apply_init_table();
         if (st == core::RpcStatus::Ok) {
@@ -185,8 +192,10 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
             rtos_delay_milliseconds(10);
         }
 
-        uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(0x0080A018u);
-        uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(0x0080A01Cu);
+        uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(
+            config::kMmioEjpegBase + 0x18u);
+        uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(
+            config::kMmioEjpegBase + 0x1Cu);
         bk_printf("[cam] try=%d sof=%lu eof=%lu done=%u len=%lu raw=%lu node=%lu reg6=%08lx cnt=%lu b0=%02x%02x%02x%02x\r\n",
                   attempt,
                   static_cast<unsigned long>(s_sof_count),
@@ -244,6 +253,17 @@ core::RpcStatus CameraCaptureDriver::bus_reset() {
     enable_mclk_and_dvp();
     if (i2c_) i2c_->init();
     return core::RpcStatus::Ok;
+}
+
+void CameraCaptureDriver::power_off() {
+    sensor_ready_ = false;
+#ifndef BK_HOST_TEST
+    if (s_ejpeg_hdl != DD_HANDLE_UNVALID) {
+        ddev_close(s_ejpeg_hdl);
+        s_ejpeg_hdl = DD_HANDLE_UNVALID;
+    }
+    saradc_disable_vddram_voltage();
+#endif
 }
 
 }  // namespace bk::drivers

@@ -11,17 +11,21 @@
 #include "drivers/gc0312_driver.hpp"
 #include "drivers/gpio_driver.hpp"
 #include "drivers/i2c1_driver.hpp"
+#include "drivers/power_driver.hpp"
 #include "drivers/saradc_driver.hpp"
 #include "drivers/sdio_storage.hpp"
 #include "drivers/wifi_driver.hpp"
 #include "protocol/rpc_dispatcher.hpp"
 #include "services/auth_service.hpp"
+#include "services/battery_buffer.hpp"
 #include "services/boot_guard.hpp"
 #include "services/camera_service.hpp"
 #include "services/config_service.hpp"
+#include "services/http_push.hpp"
 #include "services/log_service.hpp"
 #include "services/monitor_service.hpp"
 #include "services/ota_service.hpp"
+#include "services/sleep_policy.hpp"
 #include "services/watchdog_service.hpp"
 #include "utils/battery.hpp"
 #include "utils/byte_order.hpp"
@@ -30,13 +34,26 @@
 #include "base/local_wifi_cfg.h"
 #endif
 
+#ifndef BK_PUSH_HOST
+#define BK_PUSH_HOST bk::config::kDefaultPushHost
+#endif
+#ifndef BK_PUSH_PORT
+#define BK_PUSH_PORT bk::config::kDefaultPushPort
+#endif
+#ifndef BK_PUSH_TOKEN
+#define BK_PUSH_TOKEN ""
+#endif
+
 extern "C" {
 #include "include.h"
 #include "rtos_pub.h"
 #include "uart_pub.h"
 #include "start_type_pub.h"
-
-extern uint32_t xPortGetFreeHeapSize(void);
+#include "lwip/sockets.h"
+#include "lwip/inet.h"
+#ifdef bind
+#undef bind
+#endif
 extern void bk_reboot(void);
 extern int __real_bk_printf(const char* fmt, ...);
 extern void rpc_uart1_task(void* arg);
@@ -46,6 +63,7 @@ extern void cam_udp_stream_task(void* arg);
 extern bool bkr1_cam_stream_start(uint16_t interval_ms, uint16_t ttl_sec,
                                   uint32_t& out_session_id, uint16_t& out_port);
 extern void bkr1_cam_stream_stop();
+extern bool bkr1_cam_stream_active();
 extern void transport_update_sysinfo_snapshot(const uint8_t data[76]);
 }
 
@@ -59,6 +77,7 @@ bk::drivers::Gc0312Driver g_gc0312;
 bk::drivers::CameraCaptureDriver g_camera_drv;
 bk::drivers::SdioStorageDriver g_sd;
 bk::drivers::WifiDriver g_wifi;
+bk::drivers::PowerDriver g_power;
 
 bk::services::ConfigService g_config;
 bk::services::BootGuardService g_boot_guard;
@@ -75,7 +94,19 @@ beken_mutex_t g_rpc_mutex = nullptr;
 namespace {
 
 volatile bool s_uart_rpc_active = false;
+volatile bool s_push_window_active = false;
+volatile bool s_sleep_in_progress = false;
+volatile uint32_t s_ota_window_until_ms = 0u;
+volatile uint32_t s_rpc_hold_until_ms = 0u;
+volatile uint32_t s_mode_wake_hold_until_ms = 0u;
+uint32_t s_boot_ms = 0u;
+
 char s_printf_buf[256];
+char s_http_req[1536];
+char s_http_json[1536];
+char s_http_rx[1024];
+bk::services::BatteryHistoryBuffer s_batt_buf;
+bk::services::BatterySample s_batch_samples[8];
 
 class RtosTimeSource final : public bk::core::ITimeSource {
    public:
@@ -190,28 +221,411 @@ void publish_sysinfo_snapshot() {
     transport_update_sysinfo_snapshot(out);
 }
 
+bool hook_safe_mode_set(void*, uint8_t action) {
+    if (action == 1u) {
+        g_boot_guard.enter_safe_mode(bk::core::kSafeFlagManual);
+        if (!g_wifi.is_started()) {
+            g_wifi.start(g_config.config());
+        }
+    } else if (action == 0u) {
+        g_boot_guard.exit_safe_mode();
+    }
+    publish_sysinfo_snapshot();
+    return true;
+}
+
+const char* active_device_id() {
+    const char* id = g_config.config().device_id;
+    return (id[0] != '\0' && std::strcmp(id, "bkr1-001") != 0)
+               ? id
+               : bk::config::kDefaultDeviceId;
+}
+
+bool send_all_tcp(int sock, const uint8_t* buf, size_t len) {
+    size_t off = 0u;
+    while (off < len) {
+        const size_t rem = len - off;
+        const size_t chunk = (rem > 1460u) ? 1460u : rem;
+        const int n = lwip_send(sock, reinterpret_cast<const char*>(buf + off),
+                                chunk, 0);
+        if (n <= 0) return false;
+        off += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+int connect_push_server() {
+    const int sock = lwip_socket(AF_INET, SOCK_STREAM, 0);
+    if (sock < 0) return -1;
+
+    struct timeval tv{};
+    tv.tv_sec = static_cast<long>(bk::config::kPushHttpTimeoutMs / 1000u);
+    tv.tv_usec = static_cast<long>((bk::config::kPushHttpTimeoutMs % 1000u) * 1000u);
+    lwip_setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    lwip_setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(static_cast<uint16_t>(BK_PUSH_PORT));
+    addr.sin_addr.s_addr = inet_addr(BK_PUSH_HOST);
+    if (lwip_connect(sock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        lwip_close(sock);
+        return -1;
+    }
+    return sock;
+}
+
+size_t read_http_response(int sock, char* buf, size_t cap) {
+    if (sock < 0 || !buf || cap <= 1u) return 0u;
+    size_t total = 0u;
+    while (total + 1u < cap) {
+        const int n = lwip_recv(sock, buf + total, cap - 1u - total, 0);
+        if (n <= 0) break;
+        total += static_cast<size_t>(n);
+    }
+    buf[total] = '\0';
+    return total;
+}
+
+bool fetch_server_time_ms(uint64_t& out_server_ms) {
+    out_server_ms = 0u;
+    const size_t req_len = bk::services::build_http_get_request(
+        BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
+        bk::config::kDefaultServerStatusPath, BK_PUSH_TOKEN, s_http_req,
+        sizeof(s_http_req));
+    if (req_len == 0u) return false;
+
+    const int sock = connect_push_server();
+    if (sock < 0) return false;
+
+    bool ok = send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
+                           req_len);
+    size_t rx_len = 0u;
+    if (ok) {
+        rx_len = read_http_response(sock, s_http_rx, sizeof(s_http_rx));
+        ok = bk::services::http_response_is_2xx(s_http_rx, rx_len) &&
+             bk::services::parse_server_time_ms(s_http_rx, rx_len,
+                                                out_server_ms);
+    }
+    lwip_close(sock);
+    return ok;
+}
+
+size_t push_buffered_metrics(uint64_t server_now_ms, uint32_t device_now_ms) {
+    if (server_now_ms == 0u || s_batt_buf.empty()) return 0u;
+    size_t pushed_batches = 0u;
+    while (!s_batt_buf.empty()) {
+        size_t take = s_batt_buf.count();
+        if (take > 8u) take = 8u;
+        for (size_t i = 0u; i < take; ++i) {
+            if (!s_batt_buf.at(i, s_batch_samples[i])) {
+                return pushed_batches;
+            }
+        }
+        const size_t body_len = bk::services::build_metrics_ingest_json(
+            active_device_id(), s_batch_samples, take, server_now_ms,
+            device_now_ms, s_http_json, sizeof(s_http_json));
+        if (body_len == 0u) break;
+
+        const size_t hdr_len = bk::services::build_http_json_post_headers(
+            BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
+            bk::config::kDefaultPushMetricsPath, BK_PUSH_TOKEN, body_len,
+            s_http_req, sizeof(s_http_req));
+        if (hdr_len == 0u) break;
+
+        const int sock = connect_push_server();
+        if (sock < 0) break;
+
+        bool ok = send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
+                               hdr_len) &&
+                  send_all_tcp(sock,
+                               reinterpret_cast<const uint8_t*>(s_http_json),
+                               body_len);
+        if (ok) {
+            const size_t rx_len =
+                read_http_response(sock, s_http_rx, sizeof(s_http_rx));
+            ok = bk::services::http_response_is_2xx(s_http_rx, rx_len);
+        }
+        lwip_close(sock);
+        if (!ok) break;
+
+        s_batt_buf.pop_front(take);
+        ++pushed_batches;
+    }
+    return pushed_batches;
+}
+
+bool http_push_jpeg(const uint8_t* jpeg, uint32_t jpeg_len, uint16_t batt_mv,
+                    bool charging, bool ir_used, uint32_t capture_ms,
+                    const bk::drivers::WifiStatus& ws) {
+    if (!jpeg || jpeg_len == 0u) return false;
+
+    bk::services::CameraPushMeta meta{};
+    meta.device_id = active_device_id();
+    meta.fw_version = bk::config::kFirmwareVersion;
+    meta.ip_str = ws.ip;
+    meta.battery_mv = batt_mv;
+    meta.charging = charging;
+    meta.ir_used = ir_used;
+    meta.safe_mode = g_boot_guard.is_safe_mode();
+    meta.rssi = ws.rssi;
+    meta.free_heap = static_cast<uint32_t>(xPortGetFreeHeapSize());
+    meta.capture_ms = capture_ms;
+
+    const size_t hdr_len = bk::services::build_camera_push_headers(
+        BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
+        bk::config::kDefaultPushImagePath, BK_PUSH_TOKEN, jpeg_len, meta,
+        s_http_req, sizeof(s_http_req));
+    if (hdr_len == 0u) return false;
+
+    const int sock = connect_push_server();
+    if (sock < 0) return false;
+
+    const bool ok =
+        send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
+                     hdr_len) &&
+        send_all_tcp(sock, jpeg, jpeg_len);
+    bool resp_ok = false;
+    if (ok) {
+        const size_t rx_len =
+            read_http_response(sock, s_http_rx, sizeof(s_http_rx));
+        resp_ok = bk::services::http_response_is_2xx(s_http_rx, rx_len);
+    }
+    lwip_close(sock);
+    return resp_ok;
+}
+
+void record_battery_sample_now(uint32_t now_ms) {
+    g_monitor.poll();
+    if (g_monitor.battery_mv() > 0u) {
+        s_batt_buf.push(now_ms, g_monitor.battery_mv(), g_monitor.charging());
+    }
+}
+
+void run_periodic_push_cycle() {
+    if (g_boot_guard.is_safe_mode()) return;
+
+    s_push_window_active = true;
+    g_power.resume_temp_detect();
+    g_log.printf(bk::core::LogLevel::Info,
+                 "[push] wakeup: samples=%u, starting Wi-Fi\r\n",
+                 static_cast<unsigned>(s_batt_buf.count()));
+
+    if (!g_wifi.is_started()) {
+        g_wifi.start(g_config.config());
+    }
+
+    const uint32_t wait_start = rtos_get_time();
+    while (!g_wifi.is_ready() && !g_boot_guard.is_safe_mode()) {
+        g_wifi.poll(g_config.config(), false);
+        if (rtos_get_time() - wait_start >= bk::config::kPushWifiWaitMs) {
+            break;
+        }
+        rtos_delay_milliseconds(250);
+    }
+
+    if (g_boot_guard.is_safe_mode()) {
+        s_push_window_active = false;
+        return;
+    }
+
+    if (g_wifi.is_ready()) {
+        bk::drivers::WifiStatus ws{};
+        g_wifi.get_status(ws);
+        publish_sysinfo_snapshot();
+
+        uint64_t server_now_ms = 0u;
+        const bool time_ok = fetch_server_time_ms(server_now_ms);
+        const uint32_t dev_now_ms = rtos_get_time();
+        size_t batches = 0u;
+        if (time_ok && !s_batt_buf.empty()) {
+            batches = push_buffered_metrics(server_now_ms, dev_now_ms);
+        }
+
+        const uint16_t batt_mv = g_monitor.battery_mv();
+        const bool charging = g_monitor.charging();
+        bool ir_used = false;
+        const uint8_t* data = nullptr;
+        uint32_t len = 0u;
+        bk::core::CaptureMeta meta{};
+        const uint32_t t0 = rtos_get_time();
+
+        if (g_rpc_mutex != nullptr) rtos_lock_mutex(&g_rpc_mutex);
+        auto rc = g_camera_svc.capture(data, len, &meta);
+        if (rc == bk::core::RpcStatus::Ok && len > 0u && len < 11000u) {
+            g_gpio.write_pin(bk::config::kPinIrLed, true);
+            rtos_delay_milliseconds(400);
+            const uint8_t* data2 = nullptr;
+            uint32_t len2 = 0u;
+            bk::core::CaptureMeta meta2{};
+            if (g_camera_svc.capture(data2, len2, &meta2) ==
+                    bk::core::RpcStatus::Ok &&
+                data2 != nullptr && len2 > 0u) {
+                data = data2;
+                len = len2;
+                ir_used = true;
+            }
+            g_gpio.write_pin(bk::config::kPinIrLed, false);
+        }
+        const uint32_t cap_ms = rtos_get_time() - t0;
+        const bool img_ok =
+            (rc == bk::core::RpcStatus::Ok && data != nullptr && len > 0u)
+                ? http_push_jpeg(data, len, batt_mv, charging, ir_used, cap_ms,
+                                 ws)
+                : false;
+        /* Cut camera rail power immediately between 10-min captures. */
+        g_camera_drv.power_off();
+        if (g_rpc_mutex != nullptr) rtos_unlock_mutex(&g_rpc_mutex);
+
+        g_log.printf(
+            bk::core::LogLevel::Info,
+            "[push] rc=%u len=%lu mv=%u chg=%u ir=%u batches=%u img=%u rem=%u\r\n",
+            static_cast<unsigned>(rc), static_cast<unsigned long>(len),
+            static_cast<unsigned>(batt_mv), charging ? 1u : 0u,
+            ir_used ? 1u : 0u, static_cast<unsigned>(batches),
+            img_ok ? 1u : 0u, static_cast<unsigned>(s_batt_buf.count()));
+    } else {
+        g_log.printf(bk::core::LogLevel::Warn,
+                     "[push] Wi-Fi timeout; keeping %u samples buffered\r\n",
+                     static_cast<unsigned>(s_batt_buf.count()));
+    }
+
+    s_ota_window_until_ms = rtos_get_time() + bk::config::kPostPushOtaWindowMs;
+    publish_sysinfo_snapshot();
+    s_push_window_active = false;
+}
+
+bool abort_sleep_cb(void*) {
+    if (g_boot_guard.is_safe_mode()) return true;
+    if (g_ota.status().state == bk::core::OtaState::Receiving) return true;
+    if (bkr1_cam_stream_active()) return true;
+    if (!g_gpio.read_pin(bk::config::kPinKeySafeMode)) return true;
+    return false;
+}
+
+void post_sleep_tick_cb(uint32_t, void*) {
+    g_watchdog.kick_monitor(rtos_get_time());
+}
+
 void supervisor_task(void*) {
     static constexpr uint32_t kConfirmAfterMs = 15000u;
-    uint32_t start_ms = rtos_get_time();
+    s_boot_ms = rtos_get_time();
+    uint32_t next_sample_ms = s_boot_ms + bk::config::kBatterySampleIntervalMs;
+    uint32_t next_push_ms = s_boot_ms + bk::config::kBootOnlineGraceMs;
     bool confirmed = false;
 
     for (;;) {
-        g_wifi.poll(g_config.config());
+        const uint32_t now_ms = rtos_get_time();
+        const bool safe = g_boot_guard.is_safe_mode();
+        const auto& cfg = g_config.config();
+
+        if (safe) {
+            if (!g_wifi.is_started()) {
+                g_wifi.start(cfg);
+            }
+            g_wifi.poll(cfg, true);
+        } else if (g_wifi.is_started()) {
+            g_wifi.poll(cfg, cfg.sta_ssid[0] == '\0');
+        }
         publish_sysinfo_snapshot();
-        if (!confirmed && (rtos_get_time() - start_ms >= kConfirmAfterMs)) {
+
+        if (!confirmed && (now_ms - s_boot_ms >= kConfirmAfterMs)) {
             g_boot_guard.confirm_healthy();
             confirmed = true;
             g_log.printf(bk::core::LogLevel::Info, "[boot] health confirmed\r\n");
         }
-        rtos_delay_milliseconds(500);
+
+        if (static_cast<int32_t>(now_ms - next_sample_ms) >= 0) {
+            record_battery_sample_now(now_ms);
+            next_sample_ms = now_ms + bk::config::kBatterySampleIntervalMs;
+        }
+
+        if (!safe && static_cast<int32_t>(now_ms - next_push_ms) >= 0) {
+            record_battery_sample_now(rtos_get_time());
+            next_sample_ms = rtos_get_time() + bk::config::kBatterySampleIntervalMs;
+            run_periodic_push_cycle();
+            next_push_ms = rtos_get_time() + bk::config::kPushIntervalMs;
+        }
+
+        const uint32_t cur_ms = rtos_get_time();
+        bk::services::SleepInputs sin{};
+        sin.safe_mode = g_boot_guard.is_safe_mode();
+        sin.ota_receiving =
+            (g_ota.status().state == bk::core::OtaState::Receiving);
+        sin.stream_active = bkr1_cam_stream_active();
+        sin.mode_key_held = !g_gpio.read_pin(bk::config::kPinKeySafeMode);
+        sin.sleep_enabled = true;
+        sin.now_ms = cur_ms;
+        sin.boot_ms = s_boot_ms;
+        sin.boot_grace_ms = bk::config::kBootOnlineGraceMs;
+        sin.ota_window_until_ms = s_ota_window_until_ms;
+        sin.rpc_hold_until_ms = s_rpc_hold_until_ms;
+        sin.mode_wake_hold_until_ms = s_mode_wake_hold_until_ms;
+        sin.next_sample_ms = next_sample_ms;
+        sin.next_push_ms = next_push_ms;
+
+        const uint32_t sleep_ms = bk::services::SleepPolicy::next_sleep_ms(
+            sin, bk::config::kBatterySampleIntervalMs);
+        if (sleep_ms >= 500u) {
+            s_sleep_in_progress = true;
+            g_gpio.write_pin(bk::config::kPinLedBlue, false);
+            g_gpio.write_pin(bk::config::kPinIrLed, false);
+            g_camera_drv.power_off();
+            if (g_wifi.is_started()) {
+                g_wifi.stop();
+            }
+            const auto wake = g_power.lowvol_sleep_ms(
+                sleep_ms, bk::config::kPinKeySafeMode, abort_sleep_cb, nullptr,
+                post_sleep_tick_cb, nullptr);
+            s_sleep_in_progress = false;
+
+            if (wake == bk::drivers::WakeReason::Gpio ||
+                wake == bk::drivers::WakeReason::Aborted) {
+                s_mode_wake_hold_until_ms =
+                    rtos_get_time() + bk::config::kModeWakeHoldMs;
+            }
+        } else {
+            rtos_delay_milliseconds(250);
+        }
     }
 }
 
 void monitor_task(void*) {
+    bk::services::ModeHoldDetector hold_detector(
+        bk::config::kSafeKeyLongPressMs);
+    uint32_t last_mon_poll_ms = 0u;
+
     for (;;) {
-        g_monitor.poll();
-        g_watchdog.kick_monitor(rtos_get_time());
-        rtos_delay_milliseconds(1000);
+        const uint32_t now_ms = rtos_get_time();
+        if (!s_sleep_in_progress &&
+            (last_mon_poll_ms == 0u ||
+             static_cast<uint32_t>(now_ms - last_mon_poll_ms) >= 5000u)) {
+            g_monitor.poll();
+            last_mon_poll_ms = now_ms;
+        }
+        g_watchdog.kick_monitor(now_ms);
+
+        /* Long-press MODE (GPIO12) >= 3s toggles Safe Mode (continuous OTA). */
+        const bool mode_pressed = !g_gpio.read_pin(bk::config::kPinKeySafeMode);
+        if (hold_detector.update(mode_pressed, now_ms)) {
+            if (!g_boot_guard.is_safe_mode()) {
+                g_boot_guard.enter_safe_mode(bk::core::kSafeFlagManual);
+                g_log.printf(
+                    bk::core::LogLevel::Warn,
+                    "[mode] long-press 3s -> SAFE MODE ON (OTA ready)\r\n");
+                if (!g_wifi.is_started()) {
+                    g_wifi.start(g_config.config());
+                }
+            } else {
+                g_boot_guard.exit_safe_mode();
+                g_log.printf(
+                    bk::core::LogLevel::Info,
+                    "[mode] long-press 3s -> SAFE MODE OFF (low-power)\r\n");
+            }
+            publish_sysinfo_snapshot();
+        }
+
+        rtos_delay_milliseconds(bk::config::kMonitorPollMs);
     }
 }
 
@@ -220,6 +634,10 @@ void wdt_guard_task(void*) {
         rtos_delay_milliseconds(1000);
         auto reason = g_watchdog.check(rtos_get_time());
         if (reason != bk::services::HangReason::None) {
+            g_log.printf(bk::core::LogLevel::Error,
+                         "[wdt] hang reason=%u, rebooting\r\n",
+                         static_cast<unsigned>(reason));
+            rtos_delay_milliseconds(50);
             bk_reboot();
         }
     }
@@ -228,12 +646,22 @@ void wdt_guard_task(void*) {
 void led_blink_task(void*) {
     rtos_delay_milliseconds(200);
     for (;;) {
-        g_gpio.write_pin(bk::config::kPinLedBlue, true);
-        rtos_delay_milliseconds(bk::utils::kBatteryLedOnMs);
-        g_gpio.write_pin(bk::config::kPinLedBlue, false);
-        const uint32_t off_ms =
-            bk::utils::battery_led_off_ms(g_monitor.battery_percent());
-        rtos_delay_milliseconds(off_ms);
+        if (g_boot_guard.is_safe_mode()) {
+            g_gpio.write_pin(bk::config::kPinLedBlue, true);
+            rtos_delay_milliseconds(bk::utils::kSafeModeLedOnMs);
+            g_gpio.write_pin(bk::config::kPinLedBlue, false);
+            rtos_delay_milliseconds(bk::utils::kSafeModeLedOffMs);
+        } else if (s_push_window_active || g_wifi.is_ready()) {
+            g_gpio.write_pin(bk::config::kPinLedBlue, true);
+            rtos_delay_milliseconds(bk::utils::kBatteryLedOnMs);
+            g_gpio.write_pin(bk::config::kPinLedBlue, false);
+            const uint32_t off_ms =
+                bk::utils::battery_led_off_ms(g_monitor.battery_percent());
+            rtos_delay_milliseconds(off_ms);
+        } else {
+            g_gpio.write_pin(bk::config::kPinLedBlue, false);
+            rtos_delay_milliseconds(250);
+        }
     }
 }
 
@@ -242,6 +670,15 @@ void led_blink_task(void*) {
 void bkr1_set_uart_rpc_active(bool active) {
     s_uart_rpc_active = active;
     g_log.set_uart_mirror(!active);
+}
+
+void bkr1_note_rpc_activity(uint16_t cmd) {
+    const uint32_t now = rtos_get_time();
+    s_rpc_hold_until_ms = now + bk::config::kRpcActivityHoldMs;
+    if (cmd == bk::core::to_u16(bk::core::RpcCmd::OtaBegin) ||
+        cmd == bk::core::to_u16(bk::core::RpcCmd::OtaChunk)) {
+        s_ota_window_until_ms = now + bk::config::kRpcActivityHoldMs;
+    }
 }
 
 /* Disable BLE to save SRAM/Flash for Wi-Fi + Camera + SDIO. */
@@ -351,11 +788,12 @@ extern "C" void user_main(void) {
     deps.system.set_power_save = hook_set_power_save;
     deps.system.cam_stream_start = hook_cam_stream_start;
     deps.system.cam_stream_stop = hook_cam_stream_stop;
+    deps.system.safe_mode_set = hook_safe_mode_set;
     g_dispatcher.init(deps);
 
     rtos_init_mutex(&g_rpc_mutex);
     g_watchdog.init(rtos_get_time());
-    g_wifi.set_power_save(!g_boot_guard.is_safe_mode());
+    g_wifi.set_power_save(false);
     g_wifi.start(g_config.config());
     publish_sysinfo_snapshot();
 

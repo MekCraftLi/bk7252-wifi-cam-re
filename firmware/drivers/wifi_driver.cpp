@@ -110,7 +110,22 @@ void WifiDriver::start(const core::DeviceConfig& cfg) {
 #endif
 }
 
-void WifiDriver::poll(const core::DeviceConfig& cfg) {
+void WifiDriver::stop() {
+#ifndef BK_HOST_TEST
+    if (s_mode == 1) {
+        bk_wlan_stop(BK_STATION);
+    } else if (s_mode == 2) {
+        bk_wlan_stop(BK_SOFT_AP);
+    }
+    s_mode = 0;
+    s_sta_got_ip = 0;
+    s_sta_fail = 0;
+    s_ps_active = false;
+#endif
+}
+
+void WifiDriver::poll(const core::DeviceConfig& cfg,
+                      bool allow_softap_fallback) {
 #ifndef BK_HOST_TEST
     if (s_mode == 1) {
         if (sta_has_ip_now()) {
@@ -118,21 +133,25 @@ void WifiDriver::poll(const core::DeviceConfig& cfg) {
             s_sta_fail = 0;
             if (s_ps_desired && !s_ps_active) {
                 /*
-                 * Intentionally keep MCU/DTIM power-save disabled:
-                 * SDK mcu_ps/dtim_rf_ps interacts with BLE PS (CFG_USE_BLE_PS=1),
-                 * which conflicts with __wrap_ble_entry() and stalls TCP/UDP RPC.
+                 * Intentionally keep MCU/DTIM power-save disabled while Wi-Fi
+                 * is active: SDK dtim_rf_ps interacts with BLE PS and stalls
+                 * TCP/UDP RPC. Low-power sleep runs only with Wi-Fi stopped.
                  */
                 s_ps_active = false;
             }
         } else {
             s_ps_active = false;
-            if (s_sta_fail && (rtos_get_time() - s_mode_start_ms > 30000u)) {
+            if (allow_softap_fallback &&
+                (rtos_get_time() - s_mode_start_ms > 30000u) &&
+                (s_sta_fail || cfg.sta_ssid[0] == '\0' ||
+                 (rtos_get_time() - s_mode_start_ms > 35000u))) {
                 start_softap(cfg);
             }
         }
     }
 #else
     (void)cfg;
+    (void)allow_softap_fallback;
 #endif
 }
 
@@ -176,6 +195,10 @@ bool WifiDriver::is_ready() const {
 #else
     return false;
 #endif
+}
+
+bool WifiDriver::is_started() const {
+    return s_mode != 0;
 }
 
 }  // namespace bk::drivers

@@ -33,6 +33,7 @@ CMD_MEM_PEEK = 0x0008
 CMD_MEM_POKE = 0x0009
 CMD_MEM_DUMP = 0x000A
 CMD_SELFTEST_RUN = 0x000B
+CMD_SAFE_MODE_SET = 0x000C
 CMD_REBOOT = 0x00F0
 CMD_FACTORY_RESET = 0x00F1
 
@@ -338,6 +339,8 @@ def main() -> int:
     sub.add_parser("crash-get")
     sub.add_parser("crash-clear")
     sub.add_parser("ota-status")
+    p_sm = sub.add_parser("safe-mode")
+    p_sm.add_argument("mode", nargs="?", choices=["on", "off", "status"], default="status")
     sub.add_parser("reboot")
     p_peek = sub.add_parser("peek")
     p_peek.add_argument("addr")
@@ -481,6 +484,14 @@ def main() -> int:
                 ost, bst, sm, _, tot, wr, err, dlsz = struct.unpack_from("<BBBBIIII", pl, 0)
                 ver = pl[20:44].split(b"\x00", 1)[0].decode("ascii", "replace")
                 print(f"ota_st={ost} boot_ota_st={bst} safe={sm} written={wr}/{tot} err={err} dl_max={dlsz} ver={ver}")
+            else:
+                print(f"status=0x{st:04x}")
+        elif args.cmd == "safe-mode":
+            act = {"off": 0, "on": 1, "status": 2}[args.mode]
+            st, pl = t.call(CMD_SAFE_MODE_SET, bytes([act]))
+            if st == 0 and len(pl) >= 5:
+                sm, flags = struct.unpack_from("<BI", pl, 0)
+                print(f"SAFE_MODE safe_mode={sm} flags=0x{flags:x}")
             else:
                 print(f"status=0x{st:04x}")
         elif args.cmd == "reboot":

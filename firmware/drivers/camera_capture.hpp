@@ -18,6 +18,7 @@ class CameraCaptureDriver final : public core::ICameraDriver {
     core::RpcStatus capture(const uint8_t*& out_data, uint32_t& out_len,
                             core::CaptureMeta& out_meta) override;
     core::RpcStatus bus_reset() override;
+    void power_off();
 
    private:
     void enable_mclk_and_dvp();

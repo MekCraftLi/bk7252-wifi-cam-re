@@ -4,6 +4,10 @@
 *.pem
 .env
 
+# Synced SDK & generated cmake source list
+third_party/
+firmware/cmake/sdk_sources.cmake
+
 # Binary dumps, raw captures, archives & build artifacts
 dump/
 datasheet/

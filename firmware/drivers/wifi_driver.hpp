@@ -21,11 +21,13 @@ class WifiDriver final {
     constexpr WifiDriver() noexcept = default;
 
     void start(const core::DeviceConfig& cfg);
-    void poll(const core::DeviceConfig& cfg);
+    void stop();
+    void poll(const core::DeviceConfig& cfg, bool allow_softap_fallback = true);
     void set_power_save(bool enable);
     bool power_save_enabled() const;
     void get_status(WifiStatus& out) const;
     bool is_ready() const;
+    bool is_started() const;
 };
 
 }  // namespace bk::drivers

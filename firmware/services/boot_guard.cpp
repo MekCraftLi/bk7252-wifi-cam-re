@@ -103,6 +103,18 @@ core::RpcStatus BootGuardService::early_init(bool gpio12_pressed,
     return save();
 }
 
+void BootGuardService::enter_safe_mode(uint32_t flag) noexcept {
+    state_.safe_mode_flags |= flag;
+    safe_mode_ = true;
+}
+
+void BootGuardService::exit_safe_mode() noexcept {
+    state_.safe_mode_flags &=
+        ~(core::kSafeFlagManual | core::kSafeFlagGpio12 | core::kSafeFlagFailCnt);
+    state_.fail_cnt = 0u;
+    safe_mode_ = false;
+}
+
 core::RpcStatus BootGuardService::confirm_healthy() noexcept {
     bool dirty = false;
     if (state_.fail_cnt != 0u) {

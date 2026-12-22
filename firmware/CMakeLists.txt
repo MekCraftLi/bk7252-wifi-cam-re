@@ -11,7 +11,7 @@ if(NOT EXISTS "${BK_SDK_DIR}/config/sys_config.h")
 endif()
 
 if(NOT DEFINED BK_FW_VERSION)
-  set(BK_FW_VERSION "0.2.0")
+  set(BK_FW_VERSION "0.6.2")
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdk_sources.cmake")
@@ -71,6 +71,7 @@ set(BK_CPP_SRCS
   services/auth_service.cpp
   services/monitor_service.cpp
   services/camera_service.cpp
+  services/http_push.cpp
   protocol/rpc_stream_rx.cpp
   protocol/rpc_dispatcher.cpp
   protocol/transport_uart1.cpp
@@ -86,6 +87,7 @@ set(BK_CPP_SRCS
   drivers/fat32_fs.cpp
   drivers/sdio_storage.cpp
   drivers/wifi_driver.cpp
+  drivers/power_driver.cpp
   app/app_main.cpp
 )
 

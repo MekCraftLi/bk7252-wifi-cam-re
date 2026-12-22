@@ -82,7 +82,7 @@ extern "C" void rpc_uart1_task(void*) {
                 rtos_delay_milliseconds(250);
                 bk_reboot();
             }
-            rtos_delay_milliseconds(5);
+            rtos_delay_milliseconds(quiet ? 5 : 50);
         }
     }
 }

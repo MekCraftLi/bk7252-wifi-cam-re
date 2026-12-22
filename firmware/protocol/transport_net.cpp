@@ -29,6 +29,7 @@ extern bk::services::ConfigService g_config;
 extern bk::services::LogService g_log;
 extern bk::services::WatchdogService g_watchdog;
 extern beken_mutex_t g_rpc_mutex;
+extern void bkr1_note_rpc_activity(uint16_t cmd);
 
 namespace {
 
@@ -201,6 +202,7 @@ extern "C" void rpc_tcp_task(void*) {
                     bk::core::FrameView view{};
                     if (s_rx.feed(s_rxbuf + off, static_cast<size_t>(r) - off,
                                   &used, view, s_frame, sizeof(s_frame))) {
+                        bkr1_note_rpc_activity(view.cmd);
                         g_watchdog.dispatch_enter(rtos_get_time());
                         rtos_lock_mutex(&g_rpc_mutex);
                         g_dispatcher.dispatch_frame(s_sess, s_frame, view);
@@ -311,6 +313,7 @@ extern "C" void rpc_udp_task(void*) {
                 }
 
                 g_dispatcher.init_session(s_sess, "udp", true, udp_send_one, &u);
+                bkr1_note_rpc_activity(view.cmd);
                 rtos_lock_mutex(&g_rpc_mutex);
                 g_dispatcher.dispatch_frame(s_sess, s_rxbuf, view);
                 rtos_unlock_mutex(&g_rpc_mutex);
@@ -372,6 +375,10 @@ extern "C" bool bkr1_cam_stream_start(uint16_t interval_ms, uint16_t ttl_sec,
 extern "C" void bkr1_cam_stream_stop() {
     s_stream_active = false;
     s_stream_peer_ready = false;
+}
+
+extern "C" bool bkr1_cam_stream_active() {
+    return s_stream_active;
 }
 
 extern "C" void cam_udp_stream_task(void*) {

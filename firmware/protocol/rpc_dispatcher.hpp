@@ -61,6 +61,7 @@ struct SystemHooks {
                              uint16_t ttl_sec, uint32_t& out_session_id,
                              uint16_t& out_port);
     void (*cam_stream_stop)(void* ctx);
+    bool (*safe_mode_set)(void* ctx, uint8_t action);
 };
 
 struct DispatcherDeps {

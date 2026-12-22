@@ -44,6 +44,7 @@ enum class RpcCmd : uint16_t {
     MemPoke = 0x0009,
     MemDump = 0x000A,
     SelfTestRun = 0x000B,
+    SafeModeSet = 0x000C,
     Reboot = 0x00F0,
     FactoryReset = 0x00F1,
 

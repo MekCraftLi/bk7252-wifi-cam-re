@@ -49,6 +49,24 @@ inline constexpr uint32_t kOtaCommitTimeoutMs = 20000;
 inline constexpr uint32_t kRebootDelayMs = 500;
 inline constexpr uint32_t kMonitorPollMs = 100;
 
+/* Low-power sampling, periodic push, OTA grace windows & Safe Mode key. */
+inline constexpr uint32_t kBatterySampleIntervalMs = 30000u; /* 30 seconds */
+inline constexpr uint32_t kPushIntervalMs = 600000u;         /* 10 minutes */
+inline constexpr uint32_t kPushWifiWaitMs = 25000u;          /* STA connect */
+inline constexpr uint32_t kPushHttpTimeoutMs = 12000u;       /* HTTP I/O */
+inline constexpr uint32_t kBootOnlineGraceMs = 30000u;       /* Boot OTA window */
+inline constexpr uint32_t kPostPushOtaWindowMs = 15000u;     /* Post-push OTA */
+inline constexpr uint32_t kRpcActivityHoldMs = 60000u;       /* Active RPC hold */
+inline constexpr uint32_t kModeWakeHoldMs = 5000u;           /* GPIO wake grace */
+inline constexpr uint32_t kSafeKeyLongPressMs = 3000u;       /* 3s hold -> Safe */
+inline constexpr bool kRequireSafeModeForOta = false;        /* Allow OTA always */
+inline constexpr char kDefaultDeviceId[] = "cam-bk7252nl-01";
+inline constexpr char kDefaultPushHost[] = "192.168.10.142";
+inline constexpr uint16_t kDefaultPushPort = 8780u;
+inline constexpr char kDefaultPushImagePath[] = "/api/v1/camera/push";
+inline constexpr char kDefaultPushMetricsPath[] = "/api/v1/ingest/metrics";
+inline constexpr char kDefaultServerStatusPath[] = "/api/v1/status";
+
 }  // namespace bk::config
 
 #endif  // BK_CONFIG_APP_CONFIG_HPP

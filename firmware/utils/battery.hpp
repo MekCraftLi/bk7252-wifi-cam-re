@@ -14,6 +14,8 @@ struct BatteryPoint {
 inline constexpr uint32_t kBatteryLedOnMs = 500u;
 inline constexpr uint32_t kBatteryLedMaxOffMs = 1000u;
 inline constexpr uint32_t kBatteryLedMinOffMs = 50u;
+inline constexpr uint32_t kSafeModeLedOnMs = 80u;
+inline constexpr uint32_t kSafeModeLedOffMs = 80u;
 
 inline constexpr BatteryPoint kDischargeCurve[] = {
     {1612u, 0u},  {2348u, 5u},  {2452u, 10u}, {2502u, 20u},
