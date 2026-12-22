@@ -22,6 +22,8 @@ static uint8_t s_mode = 0;
 static uint32_t s_mode_start_ms = 0;
 static uint8_t s_mac[6] = {};
 static char s_active_ssid[33] = {};
+static bool s_ps_desired = false;
+static bool s_ps_active = false;
 
 #ifndef BK_HOST_TEST
 static bool sta_has_ip_now() {
@@ -114,13 +116,34 @@ void WifiDriver::poll(const core::DeviceConfig& cfg) {
         if (sta_has_ip_now()) {
             s_sta_got_ip = 1;
             s_sta_fail = 0;
-        } else if (s_sta_fail && (rtos_get_time() - s_mode_start_ms > 30000u)) {
-            start_softap(cfg);
+            if (s_ps_desired && !s_ps_active) {
+                /*
+                 * Intentionally keep MCU/DTIM power-save disabled:
+                 * SDK mcu_ps/dtim_rf_ps interacts with BLE PS (CFG_USE_BLE_PS=1),
+                 * which conflicts with __wrap_ble_entry() and stalls TCP/UDP RPC.
+                 */
+                s_ps_active = false;
+            }
+        } else {
+            s_ps_active = false;
+            if (s_sta_fail && (rtos_get_time() - s_mode_start_ms > 30000u)) {
+                start_softap(cfg);
+            }
         }
     }
 #else
     (void)cfg;
 #endif
+}
+
+void WifiDriver::set_power_save(bool enable) {
+    s_ps_desired = enable;
+    /* MCU/DTIM power-save disabled while BLE is stubbed out. */
+    s_ps_active = false;
+}
+
+bool WifiDriver::power_save_enabled() const {
+    return s_ps_active;
 }
 
 void WifiDriver::get_status(WifiStatus& out) const {

@@ -22,6 +22,8 @@ class WifiDriver final {
 
     void start(const core::DeviceConfig& cfg);
     void poll(const core::DeviceConfig& cfg);
+    void set_power_save(bool enable);
+    bool power_save_enabled() const;
     void get_status(WifiStatus& out) const;
     bool is_ready() const;
 };

@@ -790,6 +790,9 @@ void RpcDispatcher::handle_ota(RpcSession& session,
             const uint8_t* sha =
                 (view.payload_len >= 36u) ? (view.payload + 4) : nullptr;
             const core::RpcStatus rc = deps_.ota->begin(total_len, sha);
+            if (rc == core::RpcStatus::Ok && deps_.system.set_power_save != nullptr) {
+                deps_.system.set_power_save(deps_.system.ctx, false);
+            }
             utils::wr32_le(out + 0, total_len);
             utils::wr32_le(out + 4, config::kOtaDlSize);
             (void)send_resp(session, cmd, rc, view.seq, out, 8u);
@@ -831,6 +834,9 @@ void RpcDispatcher::handle_ota(RpcSession& session,
                                 reinterpret_cast<const uint8_t*>(ver), 24u);
                 pending_reboot_ = true;
             } else {
+                if (deps_.system.set_power_save != nullptr) {
+                    deps_.system.set_power_save(deps_.system.ctx, true);
+                }
                 utils::wr32_le(out, deps_.ota->status().last_err);
                 (void)send_resp(session, cmd, rc, view.seq, out, 4u);
             }
@@ -840,6 +846,9 @@ void RpcDispatcher::handle_ota(RpcSession& session,
         case core::RpcCmd::OtaAbort: {
             const core::RpcStatus rc =
                 deps_.ota ? deps_.ota->abort() : core::RpcStatus::BadArg;
+            if (deps_.system.set_power_save != nullptr) {
+                deps_.system.set_power_save(deps_.system.ctx, true);
+            }
             (void)send_resp(session, cmd, rc, view.seq, nullptr, 0u);
             break;
         }
@@ -905,6 +914,9 @@ void RpcDispatcher::handle_ota(RpcSession& session,
                                 reinterpret_cast<const uint8_t*>(ver), 24u);
                 pending_reboot_ = true;
             } else {
+                if (deps_.system.set_power_save != nullptr) {
+                    deps_.system.set_power_save(deps_.system.ctx, true);
+                }
                 utils::wr32_le(out, deps_.ota->status().last_err);
                 (void)send_resp(session, cmd, rc, view.seq, out, 4u);
             }

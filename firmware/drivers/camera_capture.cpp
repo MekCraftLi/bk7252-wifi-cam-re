@@ -107,7 +107,6 @@ void CameraCaptureDriver::enable_mclk_and_dvp() {
 void CameraCaptureDriver::init_yuv_buf(uint32_t, uint32_t) {}
 
 void CameraCaptureDriver::init() {
-    enable_mclk_and_dvp();
     if (i2c_) i2c_->init();
     sensor_ready_ = false;
 }

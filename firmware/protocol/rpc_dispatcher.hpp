@@ -56,6 +56,7 @@ struct SystemHooks {
     bool (*mem_dump)(void* ctx, uint32_t addr, uint8_t* out, uint32_t len);
     void (*reboot)(void* ctx);
     bool (*factory_reset)(void* ctx);
+    void (*set_power_save)(void* ctx, bool enable);
 };
 
 struct DispatcherDeps {

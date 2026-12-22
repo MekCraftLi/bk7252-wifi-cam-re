@@ -137,6 +137,14 @@ bool hook_factory_reset(void*) {
     return g_config.save() == bk::core::RpcStatus::Ok;
 }
 
+void hook_set_power_save(void*, bool enable) {
+    if (g_boot_guard.is_safe_mode()) {
+        g_wifi.set_power_save(false);
+        return;
+    }
+    g_wifi.set_power_save(enable);
+}
+
 bk::core::RpcStatus ota_pending_cb(void* ctx, const char* version) {
     auto* bg = static_cast<bk::services::BootGuardService*>(ctx);
     return bg ? bg->set_ota_pending(version) : bk::core::RpcStatus::BadArg;
@@ -190,7 +198,7 @@ void monitor_task(void*) {
     for (;;) {
         g_monitor.poll();
         g_watchdog.kick_monitor(rtos_get_time());
-        rtos_delay_milliseconds(250);
+        rtos_delay_milliseconds(1000);
     }
 }
 
@@ -315,10 +323,12 @@ extern "C" void user_main(void) {
     deps.system.mem_dump = hook_mem_dump;
     deps.system.reboot = hook_reboot;
     deps.system.factory_reset = hook_factory_reset;
+    deps.system.set_power_save = hook_set_power_save;
     g_dispatcher.init(deps);
 
     rtos_init_mutex(&g_rpc_mutex);
     g_watchdog.init(rtos_get_time());
+    g_wifi.set_power_save(!g_boot_guard.is_safe_mode());
     g_wifi.start(g_config.config());
     publish_sysinfo_snapshot();
 
