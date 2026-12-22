@@ -146,10 +146,13 @@ extern "C" void rpc_tcp_task(void*) {
             continue;
         }
         int nodelay = 1;
+        int keepalive = 1;
         struct timeval tv{};
         tv.tv_sec = 5;
         tv.tv_usec = 0;
         lwip_setsockopt(cli, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+        lwip_setsockopt(cli, SOL_SOCKET, SO_KEEPALIVE, &keepalive,
+                        sizeof(keepalive));
         lwip_setsockopt(cli, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         lwip_setsockopt(cli, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -159,6 +162,34 @@ extern "C" void rpc_tcp_task(void*) {
 
         int idle_timeouts = 0;
         for (;;) {
+            fd_set rfds;
+            FD_ZERO(&rfds);
+            FD_SET(listen_fd, &rfds);
+            FD_SET(cli, &rfds);
+            int max_fd = (listen_fd > cli) ? listen_fd : cli;
+            struct timeval sel_tv{};
+            sel_tv.tv_sec = 5;
+            sel_tv.tv_usec = 0;
+            int sel_rc = lwip_select(max_fd + 1, &rfds, nullptr, nullptr,
+                                     &sel_tv);
+            if (sel_rc == 0) {
+                if (++idle_timeouts >= 6) { /* 30s idle releases slot */
+                    break;
+                }
+                continue;
+            }
+            if (sel_rc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (FD_ISSET(listen_fd, &rfds)) {
+                g_log.printf(bk::core::LogLevel::Info,
+                             "[tcp] new client preempting slot\r\n");
+                break;
+            }
+            if (!FD_ISSET(cli, &rfds)) {
+                continue;
+            }
             int r = lwip_recv(cli, s_rxbuf, sizeof(s_rxbuf), 0);
             if (r > 0) {
                 idle_timeouts = 0;
