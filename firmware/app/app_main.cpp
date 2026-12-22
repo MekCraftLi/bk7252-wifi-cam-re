@@ -42,6 +42,10 @@ extern int __real_bk_printf(const char* fmt, ...);
 extern void rpc_uart1_task(void* arg);
 extern void rpc_tcp_task(void* arg);
 extern void rpc_udp_task(void* arg);
+extern void cam_udp_stream_task(void* arg);
+extern bool bkr1_cam_stream_start(uint16_t interval_ms, uint16_t ttl_sec,
+                                  uint32_t& out_session_id, uint16_t& out_port);
+extern void bkr1_cam_stream_stop();
 extern void transport_update_sysinfo_snapshot(const uint8_t data[76]);
 }
 
@@ -145,6 +149,14 @@ void hook_set_power_save(void*, bool enable) {
     }
     g_wifi.set_power_save(enable);
 }
+
+bool hook_cam_stream_start(void*, uint16_t interval_ms, uint16_t ttl_sec,
+                           uint32_t& out_session_id, uint16_t& out_port) {
+    return bkr1_cam_stream_start(interval_ms, ttl_sec, out_session_id,
+                                 out_port);
+}
+
+void hook_cam_stream_stop(void*) { bkr1_cam_stream_stop(); }
 
 bk::core::RpcStatus ota_pending_cb(void* ctx, const char* version) {
     auto* bg = static_cast<bk::services::BootGuardService*>(ctx);
@@ -337,6 +349,8 @@ extern "C" void user_main(void) {
     deps.system.reboot = hook_reboot;
     deps.system.factory_reset = hook_factory_reset;
     deps.system.set_power_save = hook_set_power_save;
+    deps.system.cam_stream_start = hook_cam_stream_start;
+    deps.system.cam_stream_stop = hook_cam_stream_stop;
     g_dispatcher.init(deps);
 
     rtos_init_mutex(&g_rpc_mutex);
@@ -355,6 +369,8 @@ extern "C" void user_main(void) {
                        rpc_tcp_task, bk::config::kStackRpcTcp, 0);
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "rpc_udp",
                        rpc_udp_task, bk::config::kStackRpcUdp, 0);
+    rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "cam_udp",
+                       cam_udp_stream_task, bk::config::kStackRpcUdp, 0);
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY + 1, "bkr1_wdt",
                        wdt_guard_task, 1024, 0);
     rtos_create_thread(nullptr, BEKEN_APPLICATION_PRIORITY, "bkr1_led",

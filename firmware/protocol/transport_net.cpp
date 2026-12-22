@@ -8,6 +8,7 @@
 #include "drivers/wifi_driver.hpp"
 #include "protocol/rpc_dispatcher.hpp"
 #include "protocol/rpc_stream_rx.hpp"
+#include "services/camera_service.hpp"
 #include "services/config_service.hpp"
 #include "services/log_service.hpp"
 #include "services/watchdog_service.hpp"
@@ -23,6 +24,7 @@ extern void bk_reboot(void);
 
 extern bk::protocol::RpcDispatcher g_dispatcher;
 extern bk::drivers::WifiDriver g_wifi;
+extern bk::services::CameraService g_camera_svc;
 extern bk::services::ConfigService g_config;
 extern bk::services::LogService g_log;
 extern bk::services::WatchdogService g_watchdog;
@@ -313,6 +315,160 @@ extern "C" void rpc_udp_task(void*) {
                 g_dispatcher.dispatch_frame(s_sess, s_rxbuf, view);
                 rtos_unlock_mutex(&g_rpc_mutex);
             }
+        }
+    }
+}
+
+namespace {
+
+volatile bool s_stream_active = false;
+volatile bool s_stream_peer_ready = false;
+volatile uint32_t s_stream_session_id = 1u;
+volatile uint16_t s_stream_interval_ms = 0u;
+volatile uint32_t s_stream_ttl_ms = 30000u;
+volatile uint32_t s_stream_deadline_ms = 0u;
+struct sockaddr_in s_stream_peer{};
+
+void drain_stream_reg_packets(int fd) {
+    uint8_t pkt[32];
+    for (int i = 0; i < 8; ++i) {
+        struct sockaddr_in peer{};
+        socklen_t plen = sizeof(peer);
+        int r = lwip_recvfrom(fd, pkt, sizeof(pkt), MSG_DONTWAIT,
+                              reinterpret_cast<struct sockaddr*>(&peer),
+                              &plen);
+        if (r < 8) break;
+        if (pkt[0] == 'B' && pkt[1] == 'K' && pkt[2] == 'U' && pkt[3] == 'S') {
+            uint32_t sid = bk::utils::rd32_le(pkt + 4);
+            if (s_stream_active && sid == s_stream_session_id) {
+                s_stream_peer = peer;
+                s_stream_peer_ready = true;
+                s_stream_deadline_ms = rtos_get_time() + s_stream_ttl_ms;
+            }
+        }
+    }
+}
+
+}  // namespace
+
+extern "C" bool bkr1_cam_stream_start(uint16_t interval_ms, uint16_t ttl_sec,
+                                      uint32_t& out_session_id,
+                                      uint16_t& out_port) {
+    if (ttl_sec == 0u) ttl_sec = 30u;
+    if (ttl_sec < 5u) ttl_sec = 5u;
+    if (ttl_sec > 120u) ttl_sec = 120u;
+    s_stream_peer_ready = false;
+    s_stream_session_id = s_stream_session_id + 1u;
+    if (s_stream_session_id == 0u) s_stream_session_id = 1u;
+    s_stream_interval_ms = interval_ms;
+    s_stream_ttl_ms = static_cast<uint32_t>(ttl_sec) * 1000u;
+    s_stream_deadline_ms = rtos_get_time() + s_stream_ttl_ms;
+    s_stream_active = true;
+    out_session_id = s_stream_session_id;
+    out_port = bk::config::kDefaultUdpStreamPort;
+    return true;
+}
+
+extern "C" void bkr1_cam_stream_stop() {
+    s_stream_active = false;
+    s_stream_peer_ready = false;
+}
+
+extern "C" void cam_udp_stream_task(void*) {
+    static constexpr size_t kUdpHdrSize = 16u;
+    static constexpr size_t kUdpSliceMax = 1168u;
+    static uint8_t s_pkt[kUdpHdrSize + kUdpSliceMax];
+
+    while (!g_wifi.is_ready()) rtos_delay_milliseconds(200);
+
+    int fd = lwip_socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        g_log.printf(bk::core::LogLevel::Error, "[cam_udp] socket failed\r\n");
+        rtos_delete_thread(nullptr);
+        return;
+    }
+
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(bk::config::kDefaultUdpStreamPort);
+    addr.sin_addr.s_addr = INADDR_ANY;
+    if (lwip_bind(fd, reinterpret_cast<struct sockaddr*>(&addr),
+                  sizeof(addr)) < 0) {
+        g_log.printf(bk::core::LogLevel::Error, "[cam_udp] bind:%u failed\r\n",
+                     static_cast<unsigned>(bk::config::kDefaultUdpStreamPort));
+        lwip_close(fd);
+        rtos_delete_thread(nullptr);
+        return;
+    }
+    g_log.printf(bk::core::LogLevel::Info, "[cam_udp] stream ready on :%u\r\n",
+                 static_cast<unsigned>(bk::config::kDefaultUdpStreamPort));
+
+    uint32_t frame_id = 0u;
+    for (;;) {
+        drain_stream_reg_packets(fd);
+
+        if (!s_stream_active) {
+            rtos_delay_milliseconds(50);
+            continue;
+        }
+        uint32_t now = rtos_get_time();
+        if (static_cast<int32_t>(now - s_stream_deadline_ms) >= 0) {
+            s_stream_active = false;
+            s_stream_peer_ready = false;
+            rtos_delay_milliseconds(50);
+            continue;
+        }
+        if (!s_stream_peer_ready) {
+            rtos_delay_milliseconds(20);
+            continue;
+        }
+
+        uint32_t t_start = rtos_get_time();
+        rtos_lock_mutex(&g_rpc_mutex);
+        const uint8_t* jpeg = nullptr;
+        uint32_t jpeg_len = 0u;
+        bk::core::CaptureMeta meta{};
+        auto rc = g_camera_svc.capture(jpeg, jpeg_len, &meta);
+        if (rc == bk::core::RpcStatus::Ok && jpeg != nullptr &&
+            jpeg_len > 0u && jpeg_len <= 65535u) {
+            ++frame_id;
+            uint32_t off = 0u;
+            while (off < jpeg_len && s_stream_active) {
+                uint32_t rem = jpeg_len - off;
+                uint16_t take = static_cast<uint16_t>(
+                    rem > kUdpSliceMax ? kUdpSliceMax : rem);
+                uint16_t flags = (off + take >= jpeg_len) ? 1u : 0u;
+                s_pkt[0] = 'B';
+                s_pkt[1] = 'K';
+                s_pkt[2] = 'J';
+                s_pkt[3] = 'F';
+                bk::utils::wr32_le(s_pkt + 4, frame_id);
+                bk::utils::wr16_le(s_pkt + 8, static_cast<uint16_t>(jpeg_len));
+                bk::utils::wr16_le(s_pkt + 10, static_cast<uint16_t>(off));
+                bk::utils::wr16_le(s_pkt + 12, take);
+                bk::utils::wr16_le(s_pkt + 14, flags);
+                std::memcpy(s_pkt + kUdpHdrSize, jpeg + off, take);
+                (void)lwip_sendto(
+                    fd, s_pkt, kUdpHdrSize + take, 0,
+                    reinterpret_cast<const struct sockaddr*>(&s_stream_peer),
+                    sizeof(s_stream_peer));
+                off += take;
+            }
+        }
+        rtos_unlock_mutex(&g_rpc_mutex);
+
+        uint16_t interval = s_stream_interval_ms;
+        if (interval > 0u) {
+            uint32_t elapsed = rtos_get_time() - t_start;
+            while (elapsed < interval && s_stream_active) {
+                uint32_t step = interval - elapsed;
+                if (step > 20u) step = 20u;
+                rtos_delay_milliseconds(step);
+                drain_stream_reg_packets(fd);
+                elapsed = rtos_get_time() - t_start;
+            }
+        } else {
+            rtos_delay_milliseconds(5);
         }
     }
 }

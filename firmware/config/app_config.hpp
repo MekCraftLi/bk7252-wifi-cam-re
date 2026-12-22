@@ -22,6 +22,7 @@ inline constexpr uint32_t kStackMonitor = 2048;
 /* Network defaults. */
 inline constexpr uint16_t kDefaultTcpPort = 4242;
 inline constexpr uint16_t kDefaultUdpPort = 4243;
+inline constexpr uint16_t kDefaultUdpStreamPort = 4244;
 inline constexpr uint32_t kDefaultUartBaud = 115200;
 inline constexpr uint16_t kDefaultStaTimeoutS = 25;
 

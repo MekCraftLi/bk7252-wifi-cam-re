@@ -57,6 +57,10 @@ struct SystemHooks {
     void (*reboot)(void* ctx);
     bool (*factory_reset)(void* ctx);
     void (*set_power_save)(void* ctx, bool enable);
+    bool (*cam_stream_start)(void* ctx, uint16_t interval_ms,
+                             uint16_t ttl_sec, uint32_t& out_session_id,
+                             uint16_t& out_port);
+    void (*cam_stream_stop)(void* ctx);
 };
 
 struct DispatcherDeps {

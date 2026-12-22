@@ -75,6 +75,8 @@ enum class RpcCmd : uint16_t {
     CamCapture = 0x0402,
     CamSetParam = 0x0403,
     CamBusReset = 0x0404,
+    CamStreamStart = 0x0407,
+    CamStreamStop = 0x0408,
 
     /* 0x05xx SDIO / TF card */
     SdInfo = 0x0501,

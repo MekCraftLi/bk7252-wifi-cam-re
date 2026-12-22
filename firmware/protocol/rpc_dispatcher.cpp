@@ -1201,6 +1201,45 @@ void RpcDispatcher::handle_camera(RpcSession& session,
             break;
         }
 
+        case core::RpcCmd::CamStreamStart: {
+            if (deps_.system.cam_stream_start == nullptr ||
+                (view.payload_len != 0u && view.payload_len != 4u)) {
+                (void)send_resp(session, cmd, core::RpcStatus::BadArg,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            uint16_t interval_ms = 0u;
+            uint16_t ttl_sec = 30u;
+            if (view.payload_len == 4u) {
+                interval_ms = utils::rd16_le(view.payload + 0);
+                ttl_sec = utils::rd16_le(view.payload + 2);
+            }
+            uint32_t sid = 0u;
+            uint16_t udp_port = 0u;
+            if (!deps_.system.cam_stream_start(deps_.system.ctx, interval_ms,
+                                               ttl_sec, sid, udp_port)) {
+                (void)send_resp(session, cmd, core::RpcStatus::Unsupported,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            uint8_t out[8]{};
+            utils::wr32_le(out + 0, sid);
+            utils::wr16_le(out + 4, udp_port);
+            utils::wr16_le(out + 6, 0u);
+            (void)send_resp(session, cmd, core::RpcStatus::Ok, view.seq, out,
+                            8u);
+            break;
+        }
+
+        case core::RpcCmd::CamStreamStop: {
+            if (deps_.system.cam_stream_stop != nullptr) {
+                deps_.system.cam_stream_stop(deps_.system.ctx);
+            }
+            (void)send_resp(session, cmd, core::RpcStatus::Ok, view.seq,
+                            nullptr, 0u);
+            break;
+        }
+
         default:
             (void)send_resp(session, cmd, core::RpcStatus::Unsupported,
                             view.seq, nullptr, 0u);
