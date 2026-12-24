@@ -5,11 +5,13 @@
 #ifndef BK_HOST_TEST
 extern "C" {
 #include "include.h"
+#include "arm_arch.h"
 #include "drv_model_pub.h"
 #include "rtos_pub.h"
+#include "icu_pub.h"
 #include "saradc_pub.h"
-extern void saradc_config_param_init(saradc_desc_t* p_ADC_drv_desc);
-extern void saradc_ensure_close(void);
+extern void temp_detect_pause_timer(void);
+extern void temp_detect_restart_detect(void);
 extern UINT32 saradc_check_busy(void);
 extern float saradc_calculate(UINT16 adc_val);
 }
@@ -18,15 +20,141 @@ extern float saradc_calculate(UINT16 adc_val);
 namespace bk::drivers {
 
 #ifndef BK_HOST_TEST
-static volatile bool s_adc_done = false;
-static saradc_desc_t s_adc_desc;
-static UINT16 s_adc_buf[8];
+namespace {
+constexpr uint32_t kAdcBase = config::kMmioSaradcBase;
+constexpr uint32_t kAdcConfig0 = kAdcBase + 0u;
+constexpr uint32_t kAdcConfig1 = kAdcBase + 1u * 4u;
+constexpr uint32_t kAdcConfig2 = kAdcBase + 2u * 4u;
+constexpr uint32_t kAdcState = kAdcBase + 3u * 4u;
+constexpr uint32_t kAdcData = kAdcBase + 4u * 4u;
+constexpr uint32_t kAdcConfig5 = kAdcBase + 5u * 4u;
+constexpr uint32_t kAdcStart = (0x01u << 0);
+constexpr uint32_t kAdcPwrXusPos = 2u;
+constexpr uint32_t kAdcPwrXusMask = 0x07FFu;
+constexpr uint32_t kAdcXtalFreqPos = 13u;
+constexpr uint32_t kAdcXtalFreqMask = 0x7Fu;
+constexpr uint32_t kAdcConfig1PreDivPos = 0u;
+constexpr uint32_t kAdcConfig1PreDivMask = 0xFFu;
+constexpr uint32_t kAdcConfig1SampleRatePos = 8u;
+constexpr uint32_t kAdcConfig1SampleRateMask = 0xFFu;
+constexpr uint32_t kAdcConfig1TargetNoPwd = (0x01u << 19);
+constexpr uint32_t kAdcConfig1TargetNumPos = 20u;
+constexpr uint32_t kAdcConfig1TargetNumMask = 0xFFFu;
+constexpr uint32_t kAdcConfig2ChnlPos = 0u;
+constexpr uint32_t kAdcConfig2ChnlMask = 0xFu;
+constexpr uint32_t kAdcConfig2SumFilterPos = 8u;
+constexpr uint32_t kAdcConfig2SumFilterMask = 0xFFu;
+constexpr uint32_t kAdcConfig2SatCtrlPos = 16u;
+constexpr uint32_t kAdcConfig2SatCtrlMask = 0x7u;
+constexpr uint32_t kAdcConfig2SatEnable = (0x01u << 19);
+constexpr uint32_t kAdcConfig2DropNumPos = 28u;
+constexpr uint32_t kAdcConfig2DropNumMask = 0xFu;
+constexpr uint32_t kAdcStateFifoEmpty = (0x01u << 30);
+constexpr uint32_t kAdcStateIntClr = ((0x01u << 4) | (0x01u << 15) | (0x01u << 17));
+constexpr uint32_t kAdcStateChnlEn = ((0x01u << 3) | (0x01u << 14) | (0x01u << 16));
+constexpr uint32_t kAdcConfig5TimeoutPos = 0u;
+constexpr uint32_t kAdcConfig5TimeoutMask = 0xFFFFFFu;
+}  // namespace
+
 static beken_mutex_t s_adc_mutex = nullptr;
 
-static void adc_isr_cb() {
-    if (s_adc_desc.current_sample_data_cnt >= s_adc_desc.data_buff_size) {
-        s_adc_done = true;
+static void saradc_reg_flush(void) {
+    UINT32 value = REG_READ(kAdcState);
+    value |= kAdcStateIntClr;
+    REG_WRITE(kAdcState, value);
+    for (int i = 0; i < 64; ++i) {
+        value = REG_READ(kAdcState);
+        if (value & kAdcStateFifoEmpty) break;
+        (void)REG_READ(kAdcData);
     }
+    for (int i = 0; i < 16; ++i) {
+        value = REG_READ(kAdcState);
+        value |= kAdcStateIntClr;
+        REG_WRITE(kAdcState, value);
+        if ((REG_READ(kAdcState) & kAdcStateIntClr) == 0u) break;
+
+    }
+}
+
+/* Direct register conversion bypassing SDK drv_model: after low-voltage
+ * sleep a lost temp_detect reference can leave the saradc device stuck in
+ * DD_STATE_OPENED/use_cnt>0, making ddev_open() return DRV_FAILURE (-5)
+ * forever even though the ADC hardware is usable. */
+static bool saradc_reg_read(uint8_t channel, uint16_t* buf, size_t want) {
+    UINT32 irq_bit = IRQ_SARADC_BIT;
+    sddev_control(ICU_DEV_NAME, CMD_ICU_INT_DISABLE, &irq_bit);
+
+    UINT32 clk_bit = PWD_SARADC_CLK_BIT;
+    sddev_control(ICU_DEV_NAME, CMD_CLK_PWR_UP, &clk_bit);
+
+    GLOBAL_INT_DECLARATION();
+    GLOBAL_INT_DISABLE();
+    UINT32 state = REG_READ(kAdcState);
+    state &= ~kAdcStateChnlEn;
+    state |= kAdcStateIntClr;
+    REG_WRITE(kAdcState, state);
+    saradc_reg_flush();
+
+    UINT32 cfg1 = REG_READ(kAdcConfig1);
+    cfg1 &= ~((kAdcConfig1PreDivMask << kAdcConfig1PreDivPos) |
+              (kAdcConfig1TargetNumMask << kAdcConfig1TargetNumPos) |
+              (kAdcConfig1SampleRateMask << kAdcConfig1SampleRatePos));
+    cfg1 |= ((0x10u & kAdcConfig1PreDivMask) << kAdcConfig1PreDivPos) |
+            ((0x20u & kAdcConfig1SampleRateMask)
+             << kAdcConfig1SampleRatePos);
+    cfg1 &= ~kAdcConfig1TargetNoPwd;
+    REG_WRITE(kAdcConfig1, cfg1);
+
+    UINT32 cfg2 = REG_READ(kAdcConfig2);
+    cfg2 &= ~((kAdcConfig2ChnlMask << kAdcConfig2ChnlPos) |
+              (kAdcConfig2SatCtrlMask << kAdcConfig2SatCtrlPos) |
+              (kAdcConfig2DropNumMask << kAdcConfig2DropNumPos) |
+              (kAdcConfig2SumFilterMask << kAdcConfig2SumFilterPos));
+    cfg2 |= ((channel & kAdcConfig2ChnlMask) << kAdcConfig2ChnlPos) |
+            ((4u & kAdcConfig2DropNumMask) << kAdcConfig2DropNumPos) |
+            kAdcConfig2SatEnable |
+            ((0x03u & kAdcConfig2SumFilterMask)
+             << kAdcConfig2SumFilterPos);
+    REG_WRITE(kAdcConfig2, cfg2);
+
+    UINT32 cfg5 = REG_READ(kAdcConfig5);
+    cfg5 &= ~(kAdcConfig5TimeoutMask << kAdcConfig5TimeoutPos);
+    REG_WRITE(kAdcConfig5, cfg5);
+
+    const UINT32 xtal_mhz = (CFG_XTAL_FREQUENCE / 1000000);
+    UINT32 cfg0 = REG_READ(kAdcConfig0);
+    cfg0 &= ~((kAdcXtalFreqMask << kAdcXtalFreqPos) |
+              (kAdcPwrXusMask << kAdcPwrXusPos));
+    cfg0 |= kAdcStart |
+            ((xtal_mhz & kAdcXtalFreqMask)
+             << kAdcXtalFreqPos) |
+            ((32u & kAdcPwrXusMask) << kAdcPwrXusPos);
+    REG_WRITE(kAdcConfig0, cfg0);
+
+    state = REG_READ(kAdcState);
+    state |= kAdcStateChnlEn;
+    REG_WRITE(kAdcState, state);
+
+    size_t got = 0u;
+    for (uint32_t guard = 0u; got < want && guard < 200000u; ++guard) {
+        state = REG_READ(kAdcState);
+        if ((state & kAdcStateFifoEmpty) == 0u) {
+            buf[got++] = static_cast<uint16_t>(REG_READ(kAdcData) & 0xFFFFu);
+            guard = 0u;
+        }
+    }
+
+    state = REG_READ(kAdcState);
+    state &= ~kAdcStateChnlEn;
+    state |= kAdcStateIntClr;
+    REG_WRITE(kAdcState, state);
+    saradc_reg_flush();
+    const bool ok = got >= want;
+    GLOBAL_INT_RESTORE();
+
+    sddev_control(ICU_DEV_NAME, CMD_CLK_PWR_DOWN, &clk_bit);
+    sddev_control(ICU_DEV_NAME, CMD_ICU_INT_ENABLE, &irq_bit);
+    return ok;
 }
 #endif
 
@@ -48,91 +176,37 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
         rtos_lock_mutex(&s_adc_mutex);
     }
 
-    /* Retry several times in case temp_detect temporarily owns SARADC. */
     bool ok = false;
-    bool recovered_busy = false;
-    UINT32 last_status = 0;
-    UINT32 last_busy = 0;
-    DD_HANDLE last_hdl = DD_HANDLE_UNVALID;
-    for (int attempt = 0; attempt < 9; ++attempt) {
-        /* If SDK saradc_is_busy remains stuck at 1 after low-voltage sleep
-         * (e.g. temp_detect or battery read interrupted mid-conversion),
-         * ddev_open() fails forever and cached voltage becomes stale.
-         * After giving a live temp_detect conversion time to finish, force
-         * the SDK close path once to clear the stale busy flag and FIFO. */
-        if (attempt >= 6 && !recovered_busy &&
-            saradc_check_busy() != 0u) {
-            saradc_ensure_close();
-            recovered_busy = true;
-            bk_printf("[adc] recovered stale busy state\r\n");
+    uint16_t samples[5] = {0, 0, 0, 0, 0};
+    for (int attempt = 0; attempt < 3 && !ok; ++attempt) {
+        /* temp_detect and our battery sampler share SARADC. Pause its timer
+         * briefly and let an in-flight conversion finish; bounded wait also
+         * tolerates a stale busy flag left by LV-PS sleep. */
+        temp_detect_pause_timer();
+        const uint32_t t0 = rtos_get_time();
+        while (saradc_check_busy() != 0u && (rtos_get_time() - t0) < 30u) {
+            rtos_delay_milliseconds(1);
         }
-        UINT32 status = 0;
-        s_adc_done = false;
-        saradc_config_param_init(&s_adc_desc);
-        s_adc_desc.channel = channel;
-        s_adc_desc.pData = s_adc_buf;
-        s_adc_desc.data_buff_size = 6;
-        s_adc_desc.current_read_data_cnt = 0;
-        s_adc_desc.current_sample_data_cnt = 0;
-        s_adc_desc.has_data = 0;
-        s_adc_desc.all_done = 0;
-        s_adc_desc.p_Int_Handler = adc_isr_cb;
+        rtos_delay_milliseconds(2);
 
-        DD_HANDLE hdl = DD_HANDLE_UNVALID;
-        GLOBAL_INT_DECLARATION();
-        GLOBAL_INT_DISABLE();
-        last_busy = saradc_check_busy();
-        if (last_busy == 0u) {
-            hdl = ddev_open(const_cast<char*>(SARADC_DEV_NAME), &status,
-                            reinterpret_cast<UINT32>(&s_adc_desc));
-        }
-        GLOBAL_INT_RESTORE();
-        last_hdl = hdl;
-        last_status = status;
-
-        if (hdl == DD_HANDLE_UNVALID || status != 0u) {
-            if (hdl != DD_HANDLE_UNVALID) {
-                ddev_close(hdl);
-            }
-            rtos_delay_milliseconds(15);
-            continue;
-        }
-
-        for (int i = 0; i < 60; ++i) {
-            if (s_adc_done || s_adc_desc.all_done) break;
-            rtos_delay_milliseconds(2);
-        }
-        ddev_close(hdl);
-        saradc_ensure_close();
-
-        if (s_adc_done || s_adc_desc.has_data ||
-            s_adc_desc.current_sample_data_cnt > 0) {
-            ok = true;
-            break;
-        }
-        rtos_delay_milliseconds(15);
+        ok = saradc_reg_read(channel, samples, 5u);
+        temp_detect_restart_detect();
+        if (!ok) rtos_delay_milliseconds(5);
     }
 
     if (!ok) {
-        bk_printf("[adc] ch%u failed busy=%lu hdl=%lu st=%lu cnt=%lu has=%u done=%u\r\n",
-                  static_cast<unsigned>(channel),
-                  static_cast<unsigned long>(last_busy),
-                  static_cast<unsigned long>(last_hdl),
-                  static_cast<unsigned long>(last_status),
-                  static_cast<unsigned long>(s_adc_desc.current_sample_data_cnt),
-                  static_cast<unsigned>(s_adc_desc.has_data),
-                  static_cast<unsigned>(s_adc_desc.all_done));
+        bk_printf("[adc] ch%u direct read failed\r\n",
+                  static_cast<unsigned>(channel));
         if (s_adc_mutex != nullptr) {
             rtos_unlock_mutex(&s_adc_mutex);
         }
         return false;
     }
 
-    uint32_t sum = 0;
-    uint32_t cnt = (s_adc_desc.current_sample_data_cnt >= 5) ? 4u : 1u;
-    uint32_t start = (s_adc_desc.current_sample_data_cnt >= 5) ? 1u : 0u;
-    for (uint32_t i = 0; i < cnt; ++i) sum += s_adc_buf[start + i];
-    uint16_t raw = static_cast<uint16_t>(sum / cnt);
+    /* Drop first sample and average the next four, matching SDK saradc_intf. */
+    uint32_t sum = 0u;
+    for (uint32_t i = 1u; i < 5u; ++i) sum += samples[i];
+    uint16_t raw = static_cast<uint16_t>(sum / 4u);
     out.raw = raw;
 
     /* Prefer BK7252N factory-calibrated conversion when in a sane range. */
