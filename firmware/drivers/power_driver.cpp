@@ -19,6 +19,7 @@ extern void lv_ps_sleep(void);
 extern PS_DEEP_WAKEUP_WAY lv_ps_wake_up_way;
 extern void bk_wdg_reload(void);
 extern void bk_task_wdt_feed(void);
+extern UINT32 saradc_check_busy(void);
 }
 #endif
 
@@ -42,6 +43,11 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
         return WakeReason::Aborted;
     }
 
+    /* Wait briefly for any in-flight temp_detect SARADC conversion to finish
+     * before pausing temp_detect, avoiding a stuck saradc_is_busy=1 state. */
+    for (int i = 0; i < 10 && saradc_check_busy() != 0u; ++i) {
+        rtos_delay_milliseconds(2);
+    }
     temp_detect_pause_timer();
 
     /* Ensure STA VIF & RF have settled into sleep before entering LV-PS. */
@@ -51,12 +57,14 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
             break;
         }
         if (abort_fn && abort_fn(abort_ctx)) {
+            temp_detect_restart_detect();
             return WakeReason::Aborted;
         }
         rtos_delay_milliseconds(50);
     }
 
     if (abort_fn && abort_fn(abort_ctx)) {
+        temp_detect_restart_detect();
         return WakeReason::Aborted;
     }
 
@@ -65,10 +73,12 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
         const uint32_t chunks = (sleep_ms + 99u) / 100u;
         for (uint32_t i = 0; i < chunks; ++i) {
             if (abort_fn && abort_fn(abort_ctx)) {
+                temp_detect_restart_detect();
                 return WakeReason::Aborted;
             }
             rtos_delay_milliseconds(100);
         }
+        temp_detect_restart_detect();
         return WakeReason::Timeout;
     }
 
@@ -120,6 +130,7 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
     /* Restore full DPLL MCLK divider immediately after wakeup. */
     mcu_ps_exit();
     sctrl_clear_gpio_wakeup();
+    temp_detect_restart_detect();
 
     if (woke_by_gpio || (abort_fn && abort_fn(abort_ctx))) {
         return WakeReason::Gpio;

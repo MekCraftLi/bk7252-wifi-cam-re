@@ -98,10 +98,10 @@ void CameraCaptureDriver::bind(I2c1Driver& i2c, Gc0312Driver& sensor) noexcept {
 
 void CameraCaptureDriver::enable_mclk_and_dvp() {
 #ifndef BK_HOST_TEST
-    /* Configure 3.5V vddram power rail before clocking the sensor. */
-    saradc_config_vddram_voltage(PSRAM_VDD_3_5V);
+    /* Match BK7252N SDK camera_intf.c: power/clock EJPEG then ensure 3.5V vddram. */
     camera_power_on();
-    rtos_delay_milliseconds(60);
+    saradc_config_vddram_voltage(PSRAM_VDD_3_5V);
+    rtos_delay_milliseconds(80);
 #endif
 }
 
@@ -159,8 +159,14 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
     uint32_t width = (param_.width == 320u) ? 320u : 640u;
     uint32_t height = (param_.height == 240u) ? 240u : 480u;
 
-    /* Retry once if the first frame (e.g. after resolution switch) lacks SOI/EOI. */
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    /* Retry up to 3 frames if an initial capture hits mid-frame sync or FIFO tail lag. */
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        if (!sensor_ready_) {
+            core::CameraInfo info{};
+            core::RpcStatus st = probe(info);
+            if (st != core::RpcStatus::Ok) return st;
+        }
+
         std::memset(s_jpeg_buf, 0, kJpegBufCap);
         std::memset(&s_ejpeg_cfg, 0, sizeof(s_ejpeg_cfg));
         s_ejpeg_cfg.rxbuf = s_jpeg_buf;
@@ -191,6 +197,10 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
             if (s_frame_done) break;
             rtos_delay_milliseconds(10);
         }
+        if (s_frame_done) {
+            /* Match SDK camera_intf.c >=2ms EOF drain so GDMA flushes FF D9 tail. */
+            rtos_delay_milliseconds(5);
+        }
 
         uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(
             config::kMmioEjpegBase + 0x18u);
@@ -217,6 +227,9 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
         uint32_t soi = 0u;
         bool has_eoi = false;
         uint32_t jpeg_len = trim_jpeg_bounds(s_jpeg_buf, search_len, soi, has_eoi);
+        if (!has_eoi && search_len < kJpegBufCap) {
+            jpeg_len = trim_jpeg_bounds(s_jpeg_buf, kJpegBufCap, soi, has_eoi);
+        }
         if (has_eoi && jpeg_len >= 512u) {
             out_data = s_jpeg_buf + soi;
             out_len = jpeg_len;
@@ -228,9 +241,10 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
             ++seq_counter_;
             return core::RpcStatus::Ok;
         }
-        /* Retry once after a brief settle if this frame had no valid SOI/EOI. */
         if (attempt == 0) {
-            rtos_delay_milliseconds(20);
+            rtos_delay_milliseconds(25);
+        } else if (attempt == 1) {
+            bus_reset();
         }
     }
 
@@ -262,7 +276,7 @@ void CameraCaptureDriver::power_off() {
         ddev_close(s_ejpeg_hdl);
         s_ejpeg_hdl = DD_HANDLE_UNVALID;
     }
-    saradc_disable_vddram_voltage();
+    /* Do not disable vddram here: cutting ioldo corrupts subsequent EJPEG/DVP captures. */
 #endif
 }
 
