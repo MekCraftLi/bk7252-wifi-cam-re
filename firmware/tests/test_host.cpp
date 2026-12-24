@@ -3079,9 +3079,6 @@ static void test_battery_buffer_and_sleep_policy() {
     in.mode_key_held = true;
     CHECK(!SleepPolicy::can_sleep(in));
     in.mode_key_held = false;
-    in.ota_window_until_ms = 65000u;
-    CHECK(!SleepPolicy::can_sleep(in));
-    in.ota_window_until_ms = 0u;
     in.rpc_hold_until_ms = 70000u;
     CHECK(!SleepPolicy::can_sleep(in));
     in.rpc_hold_until_ms = 0u;
@@ -3141,6 +3138,8 @@ static void test_http_push_helpers() {
     CHECK(gn > 0u);
     CHECK(std::strstr(buf, "GET /api/v1/status HTTP/1.1\r\n") != nullptr);
     CHECK(std::strstr(buf, "Authorization: Bearer tok123\r\n") != nullptr);
+    CHECK(std::strstr(buf, "Connection: keep-alive\r\n") != nullptr);
+    CHECK(std::strstr(buf, "Connection: close\r\n") == nullptr);
 
     const char* resp =
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n"
@@ -3169,7 +3168,6 @@ static void test_http_push_helpers() {
     meta.ip_str = "192.168.10.143";
     meta.battery_mv = 2705u;
     meta.charging = false;
-    meta.ir_used = true;
     meta.safe_mode = false;
     meta.rssi = -42;
     meta.free_heap = 330000u;
@@ -3181,6 +3179,8 @@ static void test_http_push_helpers() {
     CHECK(std::strstr(buf, "X-Camera-FW: 0.6.0\r\n") != nullptr);
     CHECK(std::strstr(buf, "X-Camera-Battery-MV: 2705\r\n") != nullptr);
     CHECK(std::strstr(buf, "Content-Length: 12345\r\n") != nullptr);
+    CHECK(std::strstr(buf, "X-Camera-IR-Used") == nullptr);
+    CHECK(std::strstr(buf, "Connection: keep-alive\r\n") != nullptr);
 
     std::printf("[OK] HTTP push & metrics JSON helpers\n");
 }

@@ -55,7 +55,7 @@ inline constexpr uint32_t kPushIntervalMs = 600000u;         /* 10 minutes */
 inline constexpr uint32_t kPushWifiWaitMs = 25000u;          /* STA connect */
 inline constexpr uint32_t kPushHttpTimeoutMs = 12000u;       /* HTTP I/O */
 inline constexpr uint32_t kBootOnlineGraceMs = 30000u;       /* Boot OTA window */
-inline constexpr uint32_t kPostPushOtaWindowMs = 15000u;     /* Post-push OTA */
+/* Post-push OTA window removed: OTA stays available only in Safe Mode. */
 inline constexpr uint32_t kRpcActivityHoldMs = 60000u;       /* Active RPC hold */
 inline constexpr uint32_t kModeWakeHoldMs = 5000u;           /* GPIO wake grace */
 inline constexpr uint32_t kSafeKeyLongPressMs = 3000u;       /* 3s hold -> Safe */

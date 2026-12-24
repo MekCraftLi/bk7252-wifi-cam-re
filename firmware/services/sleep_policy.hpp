@@ -14,7 +14,6 @@ struct SleepInputs {
     uint32_t now_ms;
     uint32_t boot_ms;
     uint32_t boot_grace_ms;
-    uint32_t ota_window_until_ms;
     uint32_t rpc_hold_until_ms;
     uint32_t mode_wake_hold_until_ms;
     uint32_t next_sample_ms;
@@ -45,9 +44,6 @@ class SleepPolicy {
             return false;
         }
         if (static_cast<uint32_t>(in.now_ms - in.boot_ms) < in.boot_grace_ms) {
-            return false;
-        }
-        if (deadline_active(in.now_ms, in.ota_window_until_ms)) {
             return false;
         }
         if (deadline_active(in.now_ms, in.rpc_hold_until_ms)) {

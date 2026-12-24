@@ -96,17 +96,18 @@ namespace {
 volatile bool s_uart_rpc_active = false;
 volatile bool s_push_window_active = false;
 volatile bool s_sleep_in_progress = false;
-volatile uint32_t s_ota_window_until_ms = 0u;
 volatile uint32_t s_rpc_hold_until_ms = 0u;
 volatile uint32_t s_mode_wake_hold_until_ms = 0u;
 uint32_t s_boot_ms = 0u;
 
 char s_printf_buf[256];
 char s_http_req[1536];
-char s_http_json[1536];
-char s_http_rx[1024];
+/* Fits one merged upload of all 32 buffered battery samples (~4.5 KiB JSON). */
+char s_http_json[6144];
+char s_http_rx[1536];
 bk::services::BatteryHistoryBuffer s_batt_buf;
-bk::services::BatterySample s_batch_samples[8];
+bk::services::BatterySample s_batch_samples[
+    bk::services::BatteryHistoryBuffer::kCapacity];
 
 class RtosTimeSource final : public bk::core::ITimeSource {
    public:
@@ -275,19 +276,146 @@ int connect_push_server() {
     return sock;
 }
 
+char ascii_lower(char c) {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+}
+
+bool ci_starts_with(const char* p, const char* lit, size_t lit_len) {
+    for (size_t i = 0u; i < lit_len; ++i) {
+        if (ascii_lower(p[i]) != ascii_lower(lit[i])) return false;
+    }
+    return true;
+}
+
+bool ci_contains(const char* hay, size_t hay_len, const char* needle,
+                 size_t needle_len) {
+    if (needle_len == 0u || hay_len < needle_len) return false;
+    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
+        if (ci_starts_with(hay + i, needle, needle_len)) return true;
+    }
+    return false;
+}
+
+bool parse_content_length_header(const char* buf, size_t header_len,
+                                 size_t& out_len) {
+    static constexpr char kName[] = "content-length:";
+    const size_t name_len = sizeof(kName) - 1u;
+    size_t line_start = 0u;
+    while (line_start < header_len) {
+        size_t line_end = line_start;
+        while (line_end < header_len && buf[line_end] != '\n') ++line_end;
+        if (line_end >= line_start + name_len &&
+            ci_starts_with(buf + line_start, kName, name_len)) {
+            size_t pos = line_start + name_len;
+            while (pos < line_end && (buf[pos] == ' ' || buf[pos] == '\t')) {
+                ++pos;
+            }
+            size_t value = 0u;
+            bool digits = false;
+            while (pos < line_end && buf[pos] >= '0' && buf[pos] <= '9') {
+                value = value * 10u + static_cast<size_t>(buf[pos] - '0');
+                ++pos;
+                digits = true;
+            }
+            if (digits) {
+                out_len = value;
+                return true;
+            }
+        }
+        line_start = line_end + 1u;
+    }
+    return false;
+}
+
+bool chunked_response_complete(const char* buf, size_t total,
+                               size_t header_len) {
+    if (total <= header_len) return false;
+    const char* body = buf + header_len;
+    const size_t body_len = total - header_len;
+    if (body_len >= 5u && std::memcmp(body, "0\r\n\r\n", 5u) == 0) {
+        return true;
+    }
+    static constexpr char kEnd[] = "\r\n0\r\n\r\n";
+    const size_t end_len = sizeof(kEnd) - 1u;
+    if (body_len < end_len) return false;
+    for (size_t i = 0u; i + end_len <= body_len; ++i) {
+        if (std::memcmp(body + i, kEnd, end_len) == 0) return true;
+    }
+    return false;
+}
+
+/* HTTP/1.1 keep-alive-aware response reader: parses Content-Length (or
+ * chunked terminator) so multiple push requests can share one TCP socket. */
 size_t read_http_response(int sock, char* buf, size_t cap) {
     if (sock < 0 || !buf || cap <= 1u) return 0u;
     size_t total = 0u;
+    size_t header_len = 0u;
+    size_t content_len = 0u;
+    bool have_headers = false;
+    bool has_cl = false;
+    bool chunked = false;
+    bool read_to_close = false;
     while (total + 1u < cap) {
         const int n = lwip_recv(sock, buf + total, cap - 1u - total, 0);
-        if (n <= 0) break;
+        if (n <= 0) {
+            buf[total] = '\0';
+            return read_to_close ? total : 0u;
+        }
         total += static_cast<size_t>(n);
+        buf[total] = '\0';
+        if (!have_headers) {
+            char* end = std::strstr(buf, "\r\n\r\n");
+            if (end == nullptr) continue;
+            have_headers = true;
+            header_len = static_cast<size_t>(end - buf) + 4u;
+            has_cl = parse_content_length_header(buf, header_len, content_len);
+            chunked = ci_contains(buf, header_len, "chunked", 7u);
+            if (!has_cl && !chunked) read_to_close = true;
+        }
+        if (has_cl) {
+            size_t need = header_len + content_len;
+            if (need >= cap) need = cap - 1u;
+            if (total >= need) {
+                buf[total] = '\0';
+                return total;
+            }
+        } else if (chunked) {
+            if (chunked_response_complete(buf, total, header_len)) {
+                buf[total] = '\0';
+                return total;
+            }
+        }
     }
     buf[total] = '\0';
     return total;
 }
 
-bool fetch_server_time_ms(uint64_t& out_server_ms) {
+bool http_exchange(int& sock, const char* req, size_t req_len,
+                   const uint8_t* body, size_t body_len, char* rx,
+                   size_t rx_cap, size_t& rx_len) {
+    rx_len = 0u;
+    if (sock < 0) sock = connect_push_server();
+    if (sock < 0) return false;
+    bool sent = send_all_tcp(sock, reinterpret_cast<const uint8_t*>(req),
+                             req_len);
+    if (sent && body != nullptr && body_len > 0u) {
+        sent = send_all_tcp(sock, body, body_len);
+    }
+    if (!sent) {
+        lwip_close(sock);
+        sock = -1;
+        return false;
+    }
+    rx_len = read_http_response(sock, rx, rx_cap);
+    if (rx_len == 0u) {
+        lwip_close(sock);
+        sock = -1;
+        return false;
+    }
+    return bk::services::http_response_is_2xx(rx, rx_len);
+}
+
+bool fetch_server_time_ms(int& sock, uint64_t& out_server_ms) {
     out_server_ms = 0u;
     const size_t req_len = bk::services::build_http_get_request(
         BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
@@ -295,68 +423,48 @@ bool fetch_server_time_ms(uint64_t& out_server_ms) {
         sizeof(s_http_req));
     if (req_len == 0u) return false;
 
-    const int sock = connect_push_server();
-    if (sock < 0) return false;
-
-    bool ok = send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
-                           req_len);
     size_t rx_len = 0u;
-    if (ok) {
-        rx_len = read_http_response(sock, s_http_rx, sizeof(s_http_rx));
-        ok = bk::services::http_response_is_2xx(s_http_rx, rx_len) &&
-             bk::services::parse_server_time_ms(s_http_rx, rx_len,
-                                                out_server_ms);
+    if (!http_exchange(sock, s_http_req, req_len, nullptr, 0u, s_http_rx,
+                       sizeof(s_http_rx), rx_len)) {
+        return false;
     }
-    lwip_close(sock);
-    return ok;
+    return bk::services::parse_server_time_ms(s_http_rx, rx_len,
+                                               out_server_ms);
 }
 
-size_t push_buffered_metrics(uint64_t server_now_ms, uint32_t device_now_ms) {
+size_t push_buffered_metrics(int& sock, uint64_t server_now_ms,
+                             uint32_t device_now_ms) {
     if (server_now_ms == 0u || s_batt_buf.empty()) return 0u;
-    size_t pushed_batches = 0u;
-    while (!s_batt_buf.empty()) {
-        size_t take = s_batt_buf.count();
-        if (take > 8u) take = 8u;
-        for (size_t i = 0u; i < take; ++i) {
-            if (!s_batt_buf.at(i, s_batch_samples[i])) {
-                return pushed_batches;
-            }
+    const size_t take = s_batt_buf.count();
+    for (size_t i = 0u; i < take; ++i) {
+        if (!s_batt_buf.at(i, s_batch_samples[i])) {
+            return 0u;
         }
-        const size_t body_len = bk::services::build_metrics_ingest_json(
-            active_device_id(), s_batch_samples, take, server_now_ms,
-            device_now_ms, s_http_json, sizeof(s_http_json));
-        if (body_len == 0u) break;
-
-        const size_t hdr_len = bk::services::build_http_json_post_headers(
-            BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
-            bk::config::kDefaultPushMetricsPath, BK_PUSH_TOKEN, body_len,
-            s_http_req, sizeof(s_http_req));
-        if (hdr_len == 0u) break;
-
-        const int sock = connect_push_server();
-        if (sock < 0) break;
-
-        bool ok = send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
-                               hdr_len) &&
-                  send_all_tcp(sock,
-                               reinterpret_cast<const uint8_t*>(s_http_json),
-                               body_len);
-        if (ok) {
-            const size_t rx_len =
-                read_http_response(sock, s_http_rx, sizeof(s_http_rx));
-            ok = bk::services::http_response_is_2xx(s_http_rx, rx_len);
-        }
-        lwip_close(sock);
-        if (!ok) break;
-
-        s_batt_buf.pop_front(take);
-        ++pushed_batches;
     }
-    return pushed_batches;
+    const size_t body_len = bk::services::build_metrics_ingest_json(
+        active_device_id(), s_batch_samples, take, server_now_ms,
+        device_now_ms, s_http_json, sizeof(s_http_json));
+    if (body_len == 0u) return 0u;
+
+    const size_t hdr_len = bk::services::build_http_json_post_headers(
+        BK_PUSH_HOST, static_cast<uint16_t>(BK_PUSH_PORT),
+        bk::config::kDefaultPushMetricsPath, BK_PUSH_TOKEN, body_len,
+        s_http_req, sizeof(s_http_req));
+    if (hdr_len == 0u) return 0u;
+
+    size_t rx_len = 0u;
+    if (!http_exchange(
+            sock, s_http_req, hdr_len,
+            reinterpret_cast<const uint8_t*>(s_http_json), body_len, s_http_rx,
+            sizeof(s_http_rx), rx_len)) {
+        return 0u;
+    }
+    s_batt_buf.pop_front(take);
+    return 1u;
 }
 
-bool http_push_jpeg(const uint8_t* jpeg, uint32_t jpeg_len, uint16_t batt_mv,
-                    bool charging, bool ir_used, uint32_t capture_ms,
+bool http_push_jpeg(int& sock, const uint8_t* jpeg, uint32_t jpeg_len,
+                    uint16_t batt_mv, bool charging, uint32_t capture_ms,
                     const bk::drivers::WifiStatus& ws) {
     if (!jpeg || jpeg_len == 0u) return false;
 
@@ -366,7 +474,6 @@ bool http_push_jpeg(const uint8_t* jpeg, uint32_t jpeg_len, uint16_t batt_mv,
     meta.ip_str = ws.ip;
     meta.battery_mv = batt_mv;
     meta.charging = charging;
-    meta.ir_used = ir_used;
     meta.safe_mode = g_boot_guard.is_safe_mode();
     meta.rssi = ws.rssi;
     meta.free_heap = static_cast<uint32_t>(xPortGetFreeHeapSize());
@@ -378,21 +485,9 @@ bool http_push_jpeg(const uint8_t* jpeg, uint32_t jpeg_len, uint16_t batt_mv,
         s_http_req, sizeof(s_http_req));
     if (hdr_len == 0u) return false;
 
-    const int sock = connect_push_server();
-    if (sock < 0) return false;
-
-    const bool ok =
-        send_all_tcp(sock, reinterpret_cast<const uint8_t*>(s_http_req),
-                     hdr_len) &&
-        send_all_tcp(sock, jpeg, jpeg_len);
-    bool resp_ok = false;
-    if (ok) {
-        const size_t rx_len =
-            read_http_response(sock, s_http_rx, sizeof(s_http_rx));
-        resp_ok = bk::services::http_response_is_2xx(s_http_rx, rx_len);
-    }
-    lwip_close(sock);
-    return resp_ok;
+    size_t rx_len = 0u;
+    return http_exchange(sock, s_http_req, hdr_len, jpeg, jpeg_len, s_http_rx,
+                         sizeof(s_http_rx), rx_len);
 }
 
 void record_battery_sample_now(uint32_t now_ms) {
@@ -430,21 +525,22 @@ void run_periodic_push_cycle() {
     }
 
     if (g_wifi.is_ready()) {
+        int push_sock = -1;
         bk::drivers::WifiStatus ws{};
         g_wifi.get_status(ws);
         publish_sysinfo_snapshot();
 
         uint64_t server_now_ms = 0u;
-        const bool time_ok = fetch_server_time_ms(server_now_ms);
+        const bool time_ok = fetch_server_time_ms(push_sock, server_now_ms);
         const uint32_t dev_now_ms = rtos_get_time();
         size_t batches = 0u;
         if (time_ok && !s_batt_buf.empty()) {
-            batches = push_buffered_metrics(server_now_ms, dev_now_ms);
+            batches =
+                push_buffered_metrics(push_sock, server_now_ms, dev_now_ms);
         }
 
         const uint16_t batt_mv = g_monitor.battery_mv();
         const bool charging = g_monitor.charging();
-        bool ir_used = false;
         const uint8_t* data = nullptr;
         uint32_t len = 0u;
         bk::core::CaptureMeta meta{};
@@ -452,45 +548,34 @@ void run_periodic_push_cycle() {
 
         if (g_rpc_mutex != nullptr) rtos_lock_mutex(&g_rpc_mutex);
         auto rc = g_camera_svc.capture(data, len, &meta);
-        if (rc == bk::core::RpcStatus::Ok && len > 0u && len < 11000u) {
-            g_gpio.write_pin(bk::config::kPinIrLed, true);
-            rtos_delay_milliseconds(400);
-            const uint8_t* data2 = nullptr;
-            uint32_t len2 = 0u;
-            bk::core::CaptureMeta meta2{};
-            if (g_camera_svc.capture(data2, len2, &meta2) ==
-                    bk::core::RpcStatus::Ok &&
-                data2 != nullptr && len2 > 0u) {
-                data = data2;
-                len = len2;
-                ir_used = true;
-            }
-            g_gpio.write_pin(bk::config::kPinIrLed, false);
-        }
         const uint32_t cap_ms = rtos_get_time() - t0;
         const bool img_ok =
             (rc == bk::core::RpcStatus::Ok && data != nullptr && len > 0u)
-                ? http_push_jpeg(data, len, batt_mv, charging, ir_used, cap_ms,
-                                 ws)
+                ? http_push_jpeg(push_sock, data, len, batt_mv, charging,
+                                 cap_ms, ws)
                 : false;
         /* Cut camera rail power immediately between 10-min captures. */
         g_camera_drv.power_off();
         if (g_rpc_mutex != nullptr) rtos_unlock_mutex(&g_rpc_mutex);
 
+        if (push_sock >= 0) {
+            lwip_close(push_sock);
+            push_sock = -1;
+        }
+
         g_log.printf(
             bk::core::LogLevel::Info,
-            "[push] rc=%u len=%lu mv=%u chg=%u ir=%u batches=%u img=%u rem=%u\r\n",
+            "[push] rc=%u len=%lu mv=%u chg=%u batches=%u img=%u rem=%u\r\n",
             static_cast<unsigned>(rc), static_cast<unsigned long>(len),
             static_cast<unsigned>(batt_mv), charging ? 1u : 0u,
-            ir_used ? 1u : 0u, static_cast<unsigned>(batches),
-            img_ok ? 1u : 0u, static_cast<unsigned>(s_batt_buf.count()));
+            static_cast<unsigned>(batches), img_ok ? 1u : 0u,
+            static_cast<unsigned>(s_batt_buf.count()));
     } else {
         g_log.printf(bk::core::LogLevel::Warn,
                      "[push] Wi-Fi timeout; keeping %u samples buffered\r\n",
                      static_cast<unsigned>(s_batt_buf.count()));
     }
 
-    s_ota_window_until_ms = rtos_get_time() + bk::config::kPostPushOtaWindowMs;
     publish_sysinfo_snapshot();
     s_push_window_active = false;
 }
@@ -558,7 +643,6 @@ void supervisor_task(void*) {
         sin.now_ms = cur_ms;
         sin.boot_ms = s_boot_ms;
         sin.boot_grace_ms = bk::config::kBootOnlineGraceMs;
-        sin.ota_window_until_ms = s_ota_window_until_ms;
         sin.rpc_hold_until_ms = s_rpc_hold_until_ms;
         sin.mode_wake_hold_until_ms = s_mode_wake_hold_until_ms;
         sin.next_sample_ms = next_sample_ms;
@@ -674,12 +758,9 @@ void bkr1_set_uart_rpc_active(bool active) {
 }
 
 void bkr1_note_rpc_activity(uint16_t cmd) {
+    (void)cmd;
     const uint32_t now = rtos_get_time();
     s_rpc_hold_until_ms = now + bk::config::kRpcActivityHoldMs;
-    if (cmd == bk::core::to_u16(bk::core::RpcCmd::OtaBegin) ||
-        cmd == bk::core::to_u16(bk::core::RpcCmd::OtaChunk)) {
-        s_ota_window_until_ms = now + bk::config::kRpcActivityHoldMs;
-    }
 }
 
 /* Disable BLE to save SRAM/Flash for Wi-Fi + Camera + SDIO. */

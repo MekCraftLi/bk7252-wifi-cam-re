@@ -14,7 +14,6 @@ struct CameraPushMeta {
     const char* ip_str;
     uint16_t battery_mv;
     bool charging;
-    bool ir_used;
     bool safe_mode;
     int8_t rssi;
     uint32_t free_heap;

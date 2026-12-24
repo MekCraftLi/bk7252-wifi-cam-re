@@ -35,13 +35,13 @@ size_t build_http_get_request(const char* host, uint16_t port, const char* path,
                           "GET %s HTTP/1.1\r\n"
                           "Host: %s:%u\r\n"
                           "Authorization: Bearer %s\r\n"
-                          "Connection: close\r\n\r\n",
+                          "Connection: keep-alive\r\n\r\n",
                           path, host, static_cast<unsigned>(port), bearer_token);
     } else {
         n = std::snprintf(out, out_cap,
                           "GET %s HTTP/1.1\r\n"
                           "Host: %s:%u\r\n"
-                          "Connection: close\r\n\r\n",
+                          "Connection: keep-alive\r\n\r\n",
                           path, host, static_cast<unsigned>(port));
     }
     if (n <= 0 || static_cast<size_t>(n) >= out_cap) return 0u;
@@ -136,7 +136,7 @@ size_t build_http_json_post_headers(const char* host, uint16_t port,
                           "Authorization: Bearer %s\r\n"
                           "Content-Type: application/json\r\n"
                           "Content-Length: %lu\r\n"
-                          "Connection: close\r\n\r\n",
+                          "Connection: keep-alive\r\n\r\n",
                           path, host, static_cast<unsigned>(port), bearer_token,
                           static_cast<unsigned long>(body_len));
     } else {
@@ -145,7 +145,7 @@ size_t build_http_json_post_headers(const char* host, uint16_t port,
                           "Host: %s:%u\r\n"
                           "Content-Type: application/json\r\n"
                           "Content-Length: %lu\r\n"
-                          "Connection: close\r\n\r\n",
+                          "Connection: keep-alive\r\n\r\n",
                           path, host, static_cast<unsigned>(port),
                           static_cast<unsigned long>(body_len));
     }
@@ -177,16 +177,15 @@ size_t build_camera_push_headers(const char* host, uint16_t port,
             "X-Camera-IP: %s\r\n"
             "X-Camera-Battery-MV: %u\r\n"
             "X-Camera-Charging: %u\r\n"
-            "X-Camera-IR-Used: %u\r\n"
             "X-Camera-Safe-Mode: %u\r\n"
             "X-Camera-RSSI: %d\r\n"
             "X-Camera-Free-Heap: %lu\r\n"
             "X-Camera-Capture-Ms: %lu\r\n"
-            "Connection: close\r\n\r\n",
+            "Connection: keep-alive\r\n\r\n",
             path, host, static_cast<unsigned>(port), bearer_token,
             static_cast<unsigned long>(jpeg_len), dev, fw, ip,
             static_cast<unsigned>(meta.battery_mv), meta.charging ? 1u : 0u,
-            meta.ir_used ? 1u : 0u, meta.safe_mode ? 1u : 0u,
+meta.safe_mode ? 1u : 0u,
             static_cast<int>(meta.rssi),
             static_cast<unsigned long>(meta.free_heap),
             static_cast<unsigned long>(meta.capture_ms));
@@ -202,16 +201,15 @@ size_t build_camera_push_headers(const char* host, uint16_t port,
             "X-Camera-IP: %s\r\n"
             "X-Camera-Battery-MV: %u\r\n"
             "X-Camera-Charging: %u\r\n"
-            "X-Camera-IR-Used: %u\r\n"
             "X-Camera-Safe-Mode: %u\r\n"
             "X-Camera-RSSI: %d\r\n"
             "X-Camera-Free-Heap: %lu\r\n"
             "X-Camera-Capture-Ms: %lu\r\n"
-            "Connection: close\r\n\r\n",
+            "Connection: keep-alive\r\n\r\n",
             path, host, static_cast<unsigned>(port),
             static_cast<unsigned long>(jpeg_len), dev, fw, ip,
             static_cast<unsigned>(meta.battery_mv), meta.charging ? 1u : 0u,
-            meta.ir_used ? 1u : 0u, meta.safe_mode ? 1u : 0u,
+meta.safe_mode ? 1u : 0u,
             static_cast<int>(meta.rssi),
             static_cast<unsigned long>(meta.free_heap),
             static_cast<unsigned long>(meta.capture_ms));
