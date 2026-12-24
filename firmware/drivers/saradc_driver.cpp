@@ -48,12 +48,24 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
         rtos_lock_mutex(&s_adc_mutex);
     }
 
-    /* Retry up to 4 times in case temp_detect temporarily owns SARADC. */
+    /* Retry several times in case temp_detect temporarily owns SARADC. */
     bool ok = false;
+    bool recovered_busy = false;
     UINT32 last_status = 0;
     UINT32 last_busy = 0;
     DD_HANDLE last_hdl = DD_HANDLE_UNVALID;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < 9; ++attempt) {
+        /* If SDK saradc_is_busy remains stuck at 1 after low-voltage sleep
+         * (e.g. temp_detect or battery read interrupted mid-conversion),
+         * ddev_open() fails forever and cached voltage becomes stale.
+         * After giving a live temp_detect conversion time to finish, force
+         * the SDK close path once to clear the stale busy flag and FIFO. */
+        if (attempt >= 6 && !recovered_busy &&
+            saradc_check_busy() != 0u) {
+            saradc_ensure_close();
+            recovered_busy = true;
+            bk_printf("[adc] recovered stale busy state\r\n");
+        }
         UINT32 status = 0;
         s_adc_done = false;
         saradc_config_param_init(&s_adc_desc);
@@ -82,7 +94,7 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
             if (hdl != DD_HANDLE_UNVALID) {
                 ddev_close(hdl);
             }
-            rtos_delay_milliseconds(10);
+            rtos_delay_milliseconds(15);
             continue;
         }
 
@@ -98,7 +110,7 @@ bool SaradcDriver::read(uint8_t channel, core::BatteryReading& out) {
             ok = true;
             break;
         }
-        rtos_delay_milliseconds(10);
+        rtos_delay_milliseconds(15);
     }
 
     if (!ok) {

@@ -49,6 +49,13 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
         rtos_delay_milliseconds(2);
     }
     temp_detect_pause_timer();
+    /* temp_detect_pause_timer() is asynchronous; give its task time to stop
+     * the 1s timer and avoid starting a conversion right before sleep. */
+    for (int i = 0; i < 20 && saradc_check_busy() != 0u; ++i) {
+        rtos_delay_milliseconds(5);
+        if ((i % 5) == 4) temp_detect_pause_timer();
+    }
+    rtos_delay_milliseconds(5);
 
     /* Ensure STA VIF & RF have settled into sleep before entering LV-PS. */
     for (int i = 0; i < 16; ++i) {
@@ -86,6 +93,14 @@ WakeReason PowerDriver::lowvol_sleep_ms(uint32_t sleep_ms,
     if (wake_gpio_pin < 40u) {
         sctrl_add_gpio_wakeup(wake_gpio_pin, LOW_LEVEL);
     }
+
+    /* Final SARADC/temp_detect quiesce right before LV-PS entry. */
+    temp_detect_pause_timer();
+    for (int i = 0; i < 20 && saradc_check_busy() != 0u; ++i) {
+        rtos_delay_milliseconds(5);
+        if ((i % 5) == 4) temp_detect_pause_timer();
+    }
+    rtos_delay_milliseconds(5);
 
     /* Initialize LV-PS clock divider & state while interrupts are enabled. */
     mcu_ps_init();
