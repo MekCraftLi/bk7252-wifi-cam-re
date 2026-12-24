@@ -67,6 +67,7 @@ CMD_SD_LIST = 0x0502
 CMD_SD_READ_FILE = 0x0503
 CMD_SD_DELETE = 0x0504
 CMD_SD_CAPTURE = 0x0505
+CMD_SD_WRITE_FILE = 0x0506
 
 EVT_GPIO_CHANGE = 0x8001
 EVT_SD_CHANGE = 0x8002
@@ -390,6 +391,10 @@ def main() -> int:
     p_sd.add_argument("path")
     p_sc = sub.add_parser("sd-capture")
     p_sc.add_argument("path")
+    p_sw = sub.add_parser("sd-write")
+    p_sw.add_argument("path")
+    p_sw.add_argument("--data", default="")
+    p_sw.add_argument("--file", type=Path, default=None)
     p_os = sub.add_parser("ota-from-sd")
     p_os.add_argument("path", nargs="?", default="")
 
@@ -632,6 +637,15 @@ def main() -> int:
                 w, h, fmt, size, crc, ts, path_b = struct.unpack_from("<IIIIII64s", pl, 0)
                 path = path_b.split(b"\x00", 1)[0].decode("utf-8", "replace")
                 print(f"[+] SD_CAPTURE path={path} {w}x{h} fmt={fmt} bytes={size} crc=0x{crc:08x} ts={ts}")
+            else:
+                print(f"status=0x{st:04x}")
+        elif args.cmd == "sd-write":
+            raw = args.file.read_bytes() if args.file else args.data.encode("utf-8")
+            pl = args.path.encode("utf-8") + b"\x00" + raw
+            st, rpl = t.call(CMD_SD_WRITE_FILE, pl, timeout=15.0)
+            if st == 0 and len(rpl) >= 8:
+                written, crc = struct.unpack_from("<II", rpl, 0)
+                print(f"[+] SD_WRITE_FILE path={args.path} bytes={written} crc=0x{crc:08x}")
             else:
                 print(f"status=0x{st:04x}")
         elif args.cmd == "ota-from-sd":

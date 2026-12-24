@@ -571,6 +571,7 @@ void supervisor_task(void*) {
             g_gpio.write_pin(bk::config::kPinLedBlue, false);
             g_gpio.write_pin(bk::config::kPinIrLed, false);
             g_camera_drv.power_off();
+            g_sd.suspend_for_sleep();
             if (g_wifi.is_started()) {
                 g_wifi.stop();
             }

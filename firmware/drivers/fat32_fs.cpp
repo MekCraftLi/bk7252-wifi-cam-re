@@ -204,12 +204,14 @@ core::RpcStatus Fat32Fs::mount() {
     return core::RpcStatus::Ok;
 }
 
-uint32_t Fat32Fs::fat_get(uint32_t cluster) {
-    if (cluster < 2u || cluster >= total_clusters_ + 2u) return kFatEoc;
+bool Fat32Fs::fat_get_checked(uint32_t cluster, uint32_t& out_next) {
+    out_next = kFatEoc;
+    if (cluster < 2u || cluster >= total_clusters_ + 2u) return false;
     uint32_t off = cluster * 4u;
     uint32_t sec_lba = fat_lba_ + (off / 512u);
-    if (!read_sector(sec_lba)) return kFatEoc;
-    return utils::rd32_le(sec_ + (off % 512u)) & kFatMask;
+    if (!read_sector(sec_lba)) return false;
+    out_next = utils::rd32_le(sec_ + (off % 512u)) & kFatMask;
+    return true;
 }
 
 bool Fat32Fs::fat_set(uint32_t cluster, uint32_t value) {
@@ -255,18 +257,28 @@ uint32_t Fat32Fs::alloc_cluster(uint32_t prev_cluster) {
     uint32_t start = (next_free_hint_ >= 2u && next_free_hint_ < max_clus)
                          ? next_free_hint_
                          : 2u;
-    for (uint32_t pass = 0; pass < 2u; ++pass) {
-        uint32_t beg = (pass == 0u) ? start : 2u;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        uint32_t c = (pass == 0u) ? start : 2u;
         uint32_t end = (pass == 0u) ? max_clus : start;
-        for (uint32_t c = beg; c < end; ++c) {
-            if (fat_get(c) == 0u) {
-                if (!fat_set(c, kFatEoc)) return 0u;
-                if (prev_cluster >= 2u) {
-                    if (!fat_set(prev_cluster, c)) return 0u;
+        while (c < end) {
+            uint32_t rel_sec = (c * 4u) / 512u;
+            if (!read_sector(fat_lba_ + rel_sec)) {
+                return 0u;
+            }
+            for (uint32_t idx = c % 128u; idx < 128u && c < end; ++idx, ++c) {
+                uint32_t val = utils::rd32_le(sec_ + idx * 4u) & kFatMask;
+                if (val == 0u) {
+                    if (!fat_set(c, kFatEoc)) return 0u;
+                    if (prev_cluster >= 2u) {
+                        if (!fat_set(prev_cluster, c)) {
+                            (void)fat_set(c, 0u);
+                            return 0u;
+                        }
+                    }
+                    next_free_hint_ = (c + 1u < max_clus) ? (c + 1u) : 2u;
+                    update_fsinfo(-1);
+                    return c;
                 }
-                next_free_hint_ = (c + 1u < max_clus) ? (c + 1u) : 2u;
-                update_fsinfo(-1);
-                return c;
             }
         }
     }
@@ -277,7 +289,8 @@ void Fat32Fs::free_chain(uint32_t start_cluster) {
     uint32_t c = start_cluster & kFatMask;
     uint32_t freed = 0u;
     while (c >= 2u && c < total_clusters_ + 2u) {
-        uint32_t next = fat_get(c);
+        uint32_t next = kFatEoc;
+        if (!fat_get_checked(c, next)) break;
         if (!fat_set(c, 0u)) break;
         ++freed;
         if (next >= kFatEocMin || next == 0u || next == c) break;
@@ -311,7 +324,7 @@ bool Fat32Fs::find_entry_in_dir(uint32_t dir_cluster, const char* sfn11,
                 }
             }
         }
-        clus = fat_get(clus);
+        if (!fat_get_checked(clus, clus)) return false;
     }
     return false;
 }
@@ -334,7 +347,7 @@ bool Fat32Fs::find_free_slot_in_dir(uint32_t dir_cluster, uint32_t& out_lba,
                 }
             }
         }
-        clus = fat_get(clus);
+        if (!fat_get_checked(clus, clus)) return false;
     }
     /* Grow directory by one zeroed cluster. */
     uint32_t nclus = alloc_cluster(last_clus);
@@ -457,7 +470,9 @@ core::RpcStatus Fat32Fs::list(const char* dir, core::SdFileEntry* out,
                 out[out_count++] = item;
             }
         }
-        clus = fat_get(clus);
+        if (!fat_get_checked(clus, clus)) {
+            return core::RpcStatus::Fs;
+        }
     }
     return core::RpcStatus::Ok;
 }
@@ -493,7 +508,7 @@ core::RpcStatus Fat32Fs::read_file(const char* path, uint32_t offset,
     uint32_t clus = loc.first_cluster;
     for (uint32_t i = 0; i < skip_clus; ++i) {
         if (clus < 2u || clus >= kFatEocMin) return core::RpcStatus::Fs;
-        clus = fat_get(clus);
+        if (!fat_get_checked(clus, clus)) return core::RpcStatus::Fs;
     }
 
     size_t done = 0u;
@@ -513,7 +528,9 @@ core::RpcStatus Fat32Fs::read_file(const char* path, uint32_t offset,
             ++sec_idx;
         }
         in_clus = 0u;
-        if (done < len) clus = fat_get(clus);
+        if (done < len && !fat_get_checked(clus, clus)) {
+            return core::RpcStatus::Fs;
+        }
     }
     out_read = done;
     return core::RpcStatus::Ok;

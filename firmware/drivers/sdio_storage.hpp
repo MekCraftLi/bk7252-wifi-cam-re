@@ -10,6 +10,7 @@ class SdioStorageDriver final : public core::IStorageDriver {
     constexpr SdioStorageDriver() noexcept = default;
 
     core::RpcStatus mount() override;
+    void suspend_for_sleep() noexcept;
     bool is_mounted() override { return mounted_; }
     core::RpcStatus info(core::SdInfo& out) override;
     core::RpcStatus list(const char* dir, core::SdFileEntry* out,
@@ -22,6 +23,10 @@ class SdioStorageDriver final : public core::IStorageDriver {
     core::RpcStatus delete_file(const char* path) override;
 
    private:
+    core::RpcStatus ensure_active();
+    bool host_driver_inited_ = false;
+    bool active_ = false;
+    bool suspended_ = false;
     bool mounted_ = false;
     uint32_t total_kb_ = 0u;
     uint32_t free_kb_ = 0u;

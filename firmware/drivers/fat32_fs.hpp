@@ -54,7 +54,7 @@ class Fat32Fs {
     uint32_t cluster_to_lba(uint32_t cluster) const noexcept;
     bool read_sector(uint32_t lba);
     bool write_sector(uint32_t lba);
-    uint32_t fat_get(uint32_t cluster);
+    bool fat_get_checked(uint32_t cluster, uint32_t& out_next);
     bool fat_set(uint32_t cluster, uint32_t value);
     uint32_t alloc_cluster(uint32_t prev_cluster);
     void free_chain(uint32_t start_cluster);

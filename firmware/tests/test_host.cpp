@@ -11,6 +11,7 @@
 #include "../core/rpc_codec.hpp"
 #include "../core/status.hpp"
 #include "../core/types.hpp"
+#include "../drivers/fat32_fs.hpp"
 #include "../protocol/rpc_dispatcher.hpp"
 #include "../protocol/rpc_stream_rx.hpp"
 #include "../services/auth_service.hpp"
@@ -2805,6 +2806,27 @@ static void test_rpc_dispatcher() {
               nullptr);
         CHECK(st == RpcStatus::NoCard);
         storage.mounted = true;
+
+        /* SdWriteFile round-trip */
+        const uint8_t wdata[10] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+        uint8_t wreq[16 + sizeof(wdata)];
+        const char* wpath = "/probe.bin";
+        const size_t wplen = std::strlen(wpath) + 1u;
+        std::memcpy(wreq, wpath, wplen);
+        std::memcpy(wreq + wplen, wdata, sizeof(wdata));
+        const uint32_t s10 = seq++;
+        dispatch_req(disp, sess, RpcCmd::SdWriteFile, s10, wreq,
+                     static_cast<uint16_t>(wplen + sizeof(wdata)));
+        pl = find_resp(g_link, RpcCmd::SdWriteFile, s10, st, plen);
+        CHECK(pl != nullptr && st == RpcStatus::Ok && plen == 8u);
+        if (pl != nullptr && plen == 8u) {
+            CHECK(bk::utils::rd32_le(pl + 0) == sizeof(wdata));
+            CHECK(bk::utils::rd32_le(pl + 4) ==
+                  bk::utils::crc32(wdata, sizeof(wdata)));
+        }
+        CHECK(std::strcmp(storage.written_path, wpath) == 0 &&
+              storage.written_len == sizeof(wdata) &&
+              std::memcmp(storage.written, wdata, sizeof(wdata)) == 0);
     }
 
     /* ---------------- 0x02xx OTA ---------------- */
@@ -3163,6 +3185,96 @@ static void test_http_push_helpers() {
     std::printf("[OK] HTTP push & metrics JSON helpers\n");
 }
 
+struct MemDisk {
+    static constexpr uint32_t kSectors = 128u;
+    uint8_t sec[kSectors][512]{};
+    bool fail_fat_reads = false;
+    uint32_t read_calls = 0u;
+
+    static bool rd(uint32_t lba, uint8_t* buf, void* ctx) {
+        auto* d = static_cast<MemDisk*>(ctx);
+        ++d->read_calls;
+        if (lba >= kSectors) return false;
+        if (d->fail_fat_reads && lba >= 2u && lba < 4u) return false;
+        std::memcpy(buf, d->sec[lba], 512u);
+        return true;
+    }
+
+    static bool wr(uint32_t lba, const uint8_t* buf, void* ctx) {
+        auto* d = static_cast<MemDisk*>(ctx);
+        if (lba >= kSectors) return false;
+        std::memcpy(d->sec[lba], buf, 512u);
+        return true;
+    }
+
+    static void sync(void*) {}
+};
+
+static void test_fat32_fs_rw_and_io_abort() {
+    static MemDisk disk{};
+    disk = MemDisk{};
+
+    /* Minimal valid FAT32 BPB at sector 0: 2 reserved, 1 FAT (2 sectors),
+     * 1 sec/cluster, root cluster = 2, FSInfo at sector 1. */
+    uint8_t* bpb = disk.sec[0];
+    bk::utils::wr16_le(bpb + 11, 512u);
+    bpb[13] = 1u;
+    bk::utils::wr16_le(bpb + 14, 2u);
+    bpb[16] = 1u;
+    bk::utils::wr32_le(bpb + 32, MemDisk::kSectors);
+    bk::utils::wr32_le(bpb + 36, 2u);
+    bk::utils::wr32_le(bpb + 44, 2u);
+    bk::utils::wr16_le(bpb + 48, 1u);
+    bpb[510] = 0x55u;
+    bpb[511] = 0xAAu;
+
+    /* FSInfo at sector 1 */
+    bk::utils::wr32_le(disk.sec[1] + 0, 0x41615252u);
+    bk::utils::wr32_le(disk.sec[1] + 484, 0x61417272u);
+    bk::utils::wr32_le(disk.sec[1] + 488, 120u);
+    bk::utils::wr32_le(disk.sec[1] + 492, 3u);
+    bk::utils::wr32_le(disk.sec[1] + 508, 0xAA550000u);
+
+    /* FAT0 at sector 2: clusters 0, 1 reserved, cluster 2 = root EOC */
+    bk::utils::wr32_le(disk.sec[2] + 0, 0x0FFFFFF8u);
+    bk::utils::wr32_le(disk.sec[2] + 4, 0x0FFFFFFFu);
+    bk::utils::wr32_le(disk.sec[2] + 8, 0x0FFFFFFFu);
+
+    bk::drivers::Fat32Fs fs;
+    fs.bind(&MemDisk::rd, &MemDisk::wr, &MemDisk::sync, &disk);
+    CHECK(fs.mount() == RpcStatus::Ok && fs.is_mounted());
+
+    const uint8_t msg[] = "BK7252N-SD-RW-CHECK-0123456789";
+    CHECK(fs.write_file("/DCIM/TEST.TXT", msg, sizeof(msg) - 1u) ==
+          RpcStatus::Ok);
+
+    bk::core::SdFileEntry ents[4]{};
+    size_t cnt = 0u;
+    CHECK(fs.list("/DCIM", ents, 4u, cnt) == RpcStatus::Ok && cnt == 1u);
+    if (cnt == 1u) {
+        CHECK(std::strcmp(ents[0].name, "TEST.TXT") == 0);
+        CHECK(ents[0].size == sizeof(msg) - 1u);
+    }
+
+    uint8_t rbuf[64]{};
+    size_t rlen = 0u;
+    CHECK(fs.read_file("/DCIM/TEST.TXT", 0u, rbuf, sizeof(rbuf), rlen) ==
+          RpcStatus::Ok);
+    CHECK(rlen == sizeof(msg) - 1u &&
+          std::memcmp(rbuf, msg, sizeof(msg) - 1u) == 0);
+    CHECK(fs.delete_file("/DCIM/TEST.TXT") == RpcStatus::Ok);
+    cnt = 99u;
+    CHECK(fs.list("/DCIM", ents, 4u, cnt) == RpcStatus::Ok && cnt == 0u);
+
+    /* Ensure alloc_cluster aborts immediately on FAT read I/O error. */
+    disk.fail_fat_reads = true;
+    disk.read_calls = 0u;
+    CHECK(fs.write_file("/FAILFAST.BIN", msg, 8u) == RpcStatus::Fs);
+    CHECK(disk.read_calls <= 8u);
+
+    std::printf("[OK] Fat32Fs R/W & fail-fast IO abort\n");
+}
+
 int main() {
     test_gc0312_and_board_config();
     test_storage_layout();
@@ -3180,6 +3292,7 @@ int main() {
     test_battery_curve_and_led();
     test_battery_buffer_and_sleep_policy();
     test_http_push_helpers();
+    test_fat32_fs_rw_and_io_abort();
 
     if (g_failures != 0) {
         std::printf("FAILED: %d/%d checks failed\n", g_failures, g_checks);

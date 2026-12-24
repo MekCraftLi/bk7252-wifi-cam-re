@@ -1493,6 +1493,51 @@ void RpcDispatcher::handle_storage(RpcSession& session,
             break;
         }
 
+        case core::RpcCmd::SdWriteFile: {
+            if (deps_.storage == nullptr) {
+                (void)send_resp(session, cmd, core::RpcStatus::NoCard,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            if (view.payload_len < 2u ||
+                view.payload_len > core::kRpcMaxPayload) {
+                (void)send_resp(session, cmd, core::RpcStatus::BadLen,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            const void* nul = std::memchr(view.payload, '\0',
+                                          view.payload_len);
+            if (nul == nullptr) {
+                (void)send_resp(session, cmd, core::RpcStatus::BadArg,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            const size_t path_len = static_cast<size_t>(
+                static_cast<const uint8_t*>(nul) - view.payload);
+            if (path_len == 0u || path_len >= sizeof(s_path_buf)) {
+                (void)send_resp(session, cmd,
+                                path_len == 0u ? core::RpcStatus::BadArg
+                                               : core::RpcStatus::BadLen,
+                                view.seq, nullptr, 0u);
+                break;
+            }
+            std::memcpy(s_path_buf, view.payload, path_len);
+            s_path_buf[path_len] = '\0';
+            const uint8_t* data_ptr = view.payload + path_len + 1u;
+            const size_t data_len = view.payload_len - (path_len + 1u);
+            const core::RpcStatus rc =
+                deps_.storage->write_file(s_path_buf, data_ptr, data_len);
+            if (rc != core::RpcStatus::Ok) {
+                (void)send_resp(session, cmd, rc, view.seq, nullptr, 0u);
+                break;
+            }
+            utils::wr32_le(out + 0, static_cast<uint32_t>(data_len));
+            utils::wr32_le(out + 4, utils::crc32(data_ptr, data_len));
+            (void)send_resp(session, cmd, core::RpcStatus::Ok, view.seq, out,
+                            8u);
+            break;
+        }
+
         default:
             (void)send_resp(session, cmd, core::RpcStatus::Unsupported,
                             view.seq, nullptr, 0u);

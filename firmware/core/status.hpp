@@ -85,6 +85,7 @@ enum class RpcCmd : uint16_t {
     SdReadFile = 0x0503,
     SdDelete = 0x0504,
     SdCapture = 0x0505,
+    SdWriteFile = 0x0506,
 
     /* 0x80xx asynchronous events */
     EvtTransferDone = 0x8010,

@@ -19,6 +19,7 @@ typedef struct {
 
 bk_err_t bk_sdio_host_driver_init(void);
 bk_err_t bk_sd_card_init(void);
+bk_err_t bk_sd_card_deinit(void);
 bk_err_t bk_sd_card_read_blocks(uint8_t* data, uint32_t block_addr,
                                 uint32_t block_num);
 bk_err_t bk_sd_card_write_blocks(const uint8_t* data, uint32_t block_addr,
@@ -83,17 +84,28 @@ namespace bk::drivers {
 core::RpcStatus SdioStorageDriver::mount() {
 #ifndef BK_HOST_TEST
     mounted_ = false;
+    suspended_ = false;
     total_kb_ = 0u;
     free_kb_ = 0u;
 
-    bk_err_t drv_rc = bk_sdio_host_driver_init();
-    if (drv_rc != BK_OK) {
-        bk_printf("[sd] host_driver_init failed rc=%d\r\n", static_cast<int>(drv_rc));
-        return core::RpcStatus::NoCard;
+    if (active_) {
+        (void)bk_sd_card_deinit();
+        active_ = false;
+    }
+
+    if (!host_driver_inited_) {
+        bk_err_t drv_rc = bk_sdio_host_driver_init();
+        if (drv_rc != BK_OK) {
+            bk_printf("[sd] host_driver_init failed rc=%d\r\n",
+                      static_cast<int>(drv_rc));
+            return core::RpcStatus::NoCard;
+        }
+        host_driver_inited_ = true;
     }
 
     bk_err_t rc = bk_sd_card_init();
     if (rc != BK_OK) {
+        (void)bk_sd_card_deinit();
         bk_printf("[sd] card_init failed rc=%d\r\n", static_cast<int>(rc));
         return core::RpcStatus::NoCard;
     }
@@ -107,11 +119,13 @@ core::RpcStatus SdioStorageDriver::mount() {
     s_fs.bind(sd_read_block, sd_write_block, sd_sync, nullptr);
     core::RpcStatus st = s_fs.mount();
     if (st != core::RpcStatus::Ok) {
+        (void)bk_sd_card_deinit();
         bk_printf("[sd] fat32 mount failed st=%u\r\n",
                   static_cast<unsigned>(st));
         return st;
     }
     free_kb_ = static_cast<uint32_t>(s_fs.free_bytes() / 1024u);
+    active_ = true;
     mounted_ = true;
     return core::RpcStatus::Ok;
 #else
@@ -119,8 +133,38 @@ core::RpcStatus SdioStorageDriver::mount() {
 #endif
 }
 
+void SdioStorageDriver::suspend_for_sleep() noexcept {
+#ifndef BK_HOST_TEST
+    if (active_) {
+        (void)bk_sd_card_deinit();
+        active_ = false;
+        if (mounted_) {
+            suspended_ = true;
+        }
+    }
+#endif
+}
+
+core::RpcStatus SdioStorageDriver::ensure_active() {
+#ifndef BK_HOST_TEST
+    if (!mounted_) {
+        return core::RpcStatus::NoCard;
+    }
+    if (active_ && !suspended_) {
+        return core::RpcStatus::Ok;
+    }
+    return mount();
+#else
+    return mounted_ ? core::RpcStatus::Ok : core::RpcStatus::NoCard;
+#endif
+}
+
 core::RpcStatus SdioStorageDriver::info(core::SdInfo& out) {
     out = core::SdInfo{};
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) {
+        return act;
+    }
     out.mounted = mounted_ ? 1 : 0;
 #ifndef BK_HOST_TEST
     if (mounted_) {
@@ -142,22 +186,33 @@ core::RpcStatus SdioStorageDriver::info(core::SdInfo& out) {
 core::RpcStatus SdioStorageDriver::list(const char* dir,
                                         core::SdFileEntry* out,
                                         size_t max_entries, size_t& out_count) {
+    out_count = 0u;
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) return act;
     return s_fs.list(dir, out, max_entries, out_count);
 }
 
 core::RpcStatus SdioStorageDriver::file_size(const char* path,
                                              uint32_t& out_size) {
+    out_size = 0u;
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) return act;
     return s_fs.file_size(path, out_size);
 }
 
 core::RpcStatus SdioStorageDriver::read_file(const char* path, uint32_t offset,
                                              uint8_t* out, size_t len,
                                              size_t& out_read) {
+    out_read = 0u;
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) return act;
     return s_fs.read_file(path, offset, out, len, out_read);
 }
 
 core::RpcStatus SdioStorageDriver::write_file(const char* path,
                                               const uint8_t* data, size_t len) {
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) return act;
     core::RpcStatus st = s_fs.write_file(path, data, len);
     if (st == core::RpcStatus::Ok) {
         free_kb_ = static_cast<uint32_t>(s_fs.free_bytes() / 1024u);
@@ -166,6 +221,8 @@ core::RpcStatus SdioStorageDriver::write_file(const char* path,
 }
 
 core::RpcStatus SdioStorageDriver::delete_file(const char* path) {
+    core::RpcStatus act = ensure_active();
+    if (act != core::RpcStatus::Ok) return act;
     core::RpcStatus st = s_fs.delete_file(path);
     if (st == core::RpcStatus::Ok) {
         free_kb_ = static_cast<uint32_t>(s_fs.free_bytes() / 1024u);
