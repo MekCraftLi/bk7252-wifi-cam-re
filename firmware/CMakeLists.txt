@@ -11,7 +11,7 @@ if(NOT EXISTS "${BK_SDK_DIR}/config/sys_config.h")
 endif()
 
 if(NOT DEFINED BK_FW_VERSION)
-  set(BK_FW_VERSION "0.6.8")
+  set(BK_FW_VERSION "0.6.10")
 endif()
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/sdk_sources.cmake")

@@ -3,17 +3,22 @@
 #include <cstring>
 
 #include "config/board_config.hpp"
+#include "services/http_push.hpp"
 
 #ifndef BK_HOST_TEST
 extern "C" {
 #include "include.h"
 #include "drv_model_pub.h"
 #include "general_dma_pub.h"
+#include "icu_pub.h"
 #include "jpeg_encoder_pub.h"
 #include "rtos_pub.h"
 #include "sys_ctrl_pub.h"
 extern void camera_power_on(void);
 extern void saradc_disable_vddram_voltage(void);
+/* Defined in SDK driver/jpeg/jpeg.c: set on JPEG_INT_ERR, normally cleared by
+ * YUV_BUF vsync handler after its destructive mid-frame DMA stop/start. */
+extern volatile uint8_t err_flag;
 }
 #endif
 
@@ -165,8 +170,8 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
     uint32_t width = (param_.width == 320u) ? 320u : 640u;
     uint32_t height = (param_.height == 240u) ? 240u : 480u;
 
-    /* Retry up to 3 frames if an initial capture hits mid-frame sync or FIFO tail lag. */
-    for (int attempt = 0; attempt < 3; ++attempt) {
+    /* Retry up to 6 times if capture hits sync/FIFO/header corruption. */
+    for (int attempt = 0; attempt < 6; ++attempt) {
         if (!sensor_ready_) {
             core::CameraInfo info{};
             core::RpcStatus st = probe(info);
@@ -191,52 +196,66 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
         s_eof_count = 0u;
         s_node_bytes = 0u;
         s_last_raw_len = 0u;
+        err_flag = false;
 
         UINT32 status = 0u;
         s_ejpeg_hdl = ddev_open(const_cast<char*>(EJPEG_DEV_NAME), &status,
                                 reinterpret_cast<UINT32>(&s_ejpeg_cfg));
         if (s_ejpeg_hdl == DD_HANDLE_UNVALID) {
-            return core::RpcStatus::CamCapture;
+            rtos_delay_milliseconds(30);
+            continue;
         }
 
-        for (int i = 0; i < 200; ++i) {
+        /* Disable SDK YUV_BUF vsync error reset (it does bk_dma_stop/start on a
+         * live DMA channel and overwrites words in the JPEG stream); JPEG FIQ
+         * still sets err_flag on JPEG_INT_ERR so we can reject bad frames. */
+        UINT32 yuv_irq_bit = FIQ_YUV_BIT;
+        sddev_control(ICU_DEV_NAME, CMD_ICU_INT_DISABLE, &yuv_irq_bit);
+        err_flag = false;
+
+        for (int i = 0; i < 80; ++i) {
             if (s_frame_done) break;
             rtos_delay_milliseconds(10);
         }
         if (s_frame_done) {
-            /* Match SDK camera_intf.c >=2ms EOF drain so GDMA flushes FF D9 tail. */
-            rtos_delay_milliseconds(5);
+            /* Short EOF drain so DMA flushes FF D9, then stop DMA before any
+             * formatting/logging can touch the bus. */
+            rtos_delay_milliseconds(3);
         }
-
-        uint32_t reg_int = *reinterpret_cast<volatile uint32_t*>(
-            config::kMmioEjpegBase + 0x18u);
-        uint32_t reg_cnt = *reinterpret_cast<volatile uint32_t*>(
-            config::kMmioEjpegBase + 0x1Cu);
-        bk_printf("[cam] try=%d sof=%lu eof=%lu done=%u len=%lu raw=%lu node=%lu reg6=%08lx cnt=%lu b0=%02x%02x%02x%02x\r\n",
-                  attempt,
-                  static_cast<unsigned long>(s_sof_count),
-                  static_cast<unsigned long>(s_eof_count),
-                  s_frame_done ? 1u : 0u,
-                  static_cast<unsigned long>(s_frame_len),
-                  static_cast<unsigned long>(s_last_raw_len),
-                  static_cast<unsigned long>(s_node_bytes),
-                  static_cast<unsigned long>(reg_int),
-                  static_cast<unsigned long>(reg_cnt),
-                  s_jpeg_buf[0], s_jpeg_buf[1], s_jpeg_buf[2], s_jpeg_buf[3]);
 
         ddev_close(s_ejpeg_hdl);
         s_ejpeg_hdl = DD_HANDLE_UNVALID;
 
-        uint32_t search_len = (s_frame_done && s_frame_len >= 64u)
-                                  ? s_frame_len
+        const uint32_t sof = s_sof_count;
+        const uint32_t eof = s_eof_count;
+        const bool hw_err = (err_flag != 0u);
+        const bool frame_done = s_frame_done;
+        const uint32_t sframe_len = s_frame_len;
+
+        uint32_t search_len = (frame_done && sframe_len >= 64u)
+                                  ? sframe_len
                                   : kJpegBufCap;
         uint32_t soi = 0u;
         bool has_eoi = false;
-        uint32_t jpeg_len = trim_jpeg_bounds(s_jpeg_buf, search_len, soi, has_eoi);
+        uint32_t jpeg_len =
+            trim_jpeg_bounds(s_jpeg_buf, search_len, soi, has_eoi);
         if (!has_eoi && search_len < kJpegBufCap) {
             jpeg_len = trim_jpeg_bounds(s_jpeg_buf, kJpegBufCap, soi, has_eoi);
         }
-        if (has_eoi && jpeg_len >= 512u) {
+        const bool valid =
+            frame_done && sof == 1u && eof == 1u && !hw_err && soi == 0u &&
+            has_eoi && jpeg_len >= 512u &&
+            bk::services::camera_jpeg_is_valid(s_jpeg_buf + soi, jpeg_len);
+
+        bk_printf(
+            "[cam] try=%d sof=%lu eof=%lu done=%u err=%u ok=%u len=%lu b0=%02x%02x%02x%02x\r\n",
+            attempt, static_cast<unsigned long>(sof),
+            static_cast<unsigned long>(eof), frame_done ? 1u : 0u,
+            hw_err ? 1u : 0u, valid ? 1u : 0u,
+            static_cast<unsigned long>(jpeg_len), s_jpeg_buf[0], s_jpeg_buf[1],
+            s_jpeg_buf[2], s_jpeg_buf[3]);
+
+        if (valid) {
             out_data = s_jpeg_buf + soi;
             out_len = jpeg_len;
             out_meta.width = width;
@@ -247,9 +266,10 @@ core::RpcStatus CameraCaptureDriver::capture(const uint8_t*& out_data,
             ++seq_counter_;
             return core::RpcStatus::Ok;
         }
-        if (attempt == 0) {
-            rtos_delay_milliseconds(25);
-        } else if (attempt == 1) {
+        if (attempt < 4) {
+            /* Let in-flight jpg err state settle before re-opening EJPEG. */
+            rtos_delay_milliseconds(80);
+        } else {
             bus_reset();
         }
     }

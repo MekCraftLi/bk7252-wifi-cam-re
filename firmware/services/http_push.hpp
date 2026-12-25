@@ -48,6 +48,12 @@ size_t build_camera_push_headers(const char* host, uint16_t port,
 
 bool http_response_is_2xx(const char* http_response, size_t len) noexcept;
 
+/**
+ * Validates a trimmed GC0312 EJPEG frame without decoding it:
+ * canonical 628-byte header CRC32, stuffed entropy scan, terminal EOI.
+ */
+bool camera_jpeg_is_valid(const uint8_t* jpeg, size_t len) noexcept;
+
 }  // namespace bk::services
 
 #endif  // BK_SERVICES_HTTP_PUSH_HPP

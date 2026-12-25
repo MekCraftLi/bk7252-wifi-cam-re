@@ -3,9 +3,14 @@
 #include <cstdio>
 #include <cstring>
 
+#include "../utils/crc.hpp"
+
 namespace bk::services {
 
 namespace {
+
+constexpr size_t kCameraJpegHeaderBytes = 628u;
+constexpr uint32_t kCameraJpegHeaderCrc32 = 0x9C7118A7u;
 
 const char* u64_to_dec(uint64_t val, char* buf, size_t cap) noexcept {
     if (!buf || cap < 2u) return "0";
@@ -229,6 +234,35 @@ bool http_response_is_2xx(const char* http_response, size_t len) noexcept {
     const char c1 = http_response[sp + 2u];
     const char c2 = http_response[sp + 3u];
     return c0 == '2' && c1 >= '0' && c1 <= '9' && c2 >= '0' && c2 <= '9';
+}
+
+bool camera_jpeg_is_valid(const uint8_t* jpeg, size_t len) noexcept {
+    if (jpeg == nullptr || len <= kCameraJpegHeaderBytes + 2u) return false;
+    if (jpeg[0] != 0xFFu || jpeg[1] != 0xD8u) return false;
+    if (jpeg[len - 2u] != 0xFFu || jpeg[len - 1u] != 0xD9u) return false;
+    if (utils::crc32(jpeg, kCameraJpegHeaderBytes) !=
+        kCameraJpegHeaderCrc32) {
+        return false;
+    }
+    /* Canonical header (with SOS) ends at byte 628. Stream has no restart
+     * markers, so 0xFF inside entropy must be stuffed as FF 00 (or be the
+     * fill bytes right before the terminal FF D9). */
+    size_t i = kCameraJpegHeaderBytes;
+    while (i < len) {
+        if (jpeg[i] != 0xFFu) {
+            ++i;
+            continue;
+        }
+        size_t j = i;
+        while (j < len && jpeg[j] == 0xFFu) ++j;
+        if (j >= len) return false;
+        if (jpeg[j] == 0x00u) {
+            i = j + 1u;
+            continue;
+        }
+        return jpeg[j] == 0xD9u && j == (len - 1u);
+    }
+    return false;
 }
 
 }  // namespace bk::services

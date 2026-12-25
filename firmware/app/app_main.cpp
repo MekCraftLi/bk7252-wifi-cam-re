@@ -541,6 +541,12 @@ void run_periodic_push_cycle() {
 
         const uint16_t batt_mv = g_monitor.battery_mv();
         const bool charging = g_monitor.charging();
+        /* Close keep-alive socket before capture so lwIP/Wi-Fi traffic does not
+         * contend with JPEG RX DMA while frames are being encoded. */
+        if (push_sock >= 0) {
+            lwip_close(push_sock);
+            push_sock = -1;
+        }
         const uint8_t* data = nullptr;
         uint32_t len = 0u;
         bk::core::CaptureMeta meta{};
