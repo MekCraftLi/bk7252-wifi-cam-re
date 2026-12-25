@@ -131,6 +131,12 @@ core::RpcStatus CameraCaptureDriver::probe(core::CameraInfo& info) {
         if (st == core::RpcStatus::Ok) {
             sensor_ready_ = true;
             info.detected = 1;
+#ifndef BK_HOST_TEST
+            /* GC0312 needs AEC/AGC frames to settle after re-init following
+             * sleep; without warm-up the first JPEG is almost completely
+             * black (the old IR/recapture path accidentally masked this). */
+            rtos_delay_milliseconds(600);
+#endif
         }
     }
     return st;
